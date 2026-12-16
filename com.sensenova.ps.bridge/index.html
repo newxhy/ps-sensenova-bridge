@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>日日新 · 生图回填</title>
+<link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+<div class="app">
+
+  <header class="hdr">
+    <span class="brand">日日新<b>生图回填</b></span>
+    <span class="dot" id="dot"></span>
+    <span class="ver">v0.1</span>
+  </header>
+
+  <section class="block">
+    <div class="row">
+      <span class="label">API Key</span>
+      <span class="spacer"></span>
+      <span class="hint" id="keyState">未保存</span>
+    </div>
+    <input id="key" type="password" spellcheck="false" autocomplete="off" placeholder="sk-..." />
+    <div class="row">
+      <button id="saveKey" class="grow">保存 Key</button>
+      <button id="testKey" class="ghost">测试</button>
+      <button id="clearKey" class="ghost">清除</button>
+    </div>
+  </section>
+
+  <section class="block">
+    <div class="row">
+      <span class="label">参考图</span>
+      <span class="spacer"></span>
+      <span class="hint" id="refState">无（走文生图）</span>
+    </div>
+    <div class="row">
+      <button id="refSel" class="grow">取选区</button>
+      <button id="refDoc" class="grow">取整幅</button>
+      <button id="refClear" class="ghost">清除</button>
+    </div>
+    <div class="thumb" id="refThumb"><span>有参考图时走 /images/edits，没有则走 /images/generations</span></div>
+  </section>
+
+  <section class="block">
+    <div class="row">
+      <span class="label">提示词</span>
+      <span class="spacer"></span>
+      <span class="hint" id="pLen">0 字</span>
+    </div>
+    <textarea id="prompt" rows="4" spellcheck="false" placeholder="描述你想要的画面，或要改成什么样…"></textarea>
+    <div class="chips" id="presets"></div>
+  </section>
+
+  <section class="block">
+    <div class="row">
+      <span class="label">比例</span>
+      <span class="spacer"></span>
+      <span class="hint" id="ratioHint">自动</span>
+    </div>
+    <div class="chips" id="ratios"></div>
+    <div class="row">
+      <span class="label">清晰度</span>
+      <span class="spacer"></span>
+      <span class="chips inline" id="sizes"></span>
+    </div>
+    <div class="row">
+      <label class="chk"><input type="checkbox" id="stretch" checked />拉伸铺满</label>
+      <label class="chk"><input type="checkbox" id="wm" />加水印</label>
+      <label class="chk" title="关掉后按你的原话生成，不让平台自动扩写「高清、电影感」这类词"><input type="checkbox" id="enhance" />提示词增强</label>
+      <label class="chk" title="给回填层加 0.5px 柔化 + 1.5% 颗粒，贴近实拍质感；落成智能滤镜，可随时关"><input type="checkbox" id="matchTex" checked />质感匹配</label>
+    </div>
+  </section>
+
+  <section class="block">
+    <div class="row">
+      <span class="label">回填区</span>
+      <span class="spacer"></span>
+      <b id="fillInfo" class="mono">未就绪</b>
+    </div>
+    <div class="row">
+      <span class="label">边缘羽化</span>
+      <input id="feather" class="num" type="number" min="0" max="80" step="2" value="12" />
+      <span class="hint">px · 0 = 硬边</span>
+    </div>
+    <button id="run" class="primary big">生成并回填</button>
+  </section>
+
+  <footer class="status" id="status">正在连接 Photoshop…</footer>
+</div>
+<script src="./panel.js"></script>
+</body>
+</html>

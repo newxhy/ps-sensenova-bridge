@@ -1,0 +1,877 @@
+/* ============================================================
+   日日新 · 生图回填 v0.1
+   面板 → Node(https) → 日日新 API → 本地 PNG → PS(JSX) 智能对象回填
+   ============================================================ */
+(function () {
+  'use strict';
+
+  var fs = require('fs');
+  var pathMod = require('path');
+  var os = require('os');
+  var https = require('https');
+  var http = require('http');
+  var tls = require('tls');
+  var cp = require('child_process');
+  var Buffer = require('buffer').Buffer;
+
+  var API_HOST = 'token.sensenova.cn';
+  var MODEL = 'sensenova-u1.5-lite';
+  var POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+  var EXT = '';
+  var KEY_STORE = 'snb_key';
+  var TMP = pathMod.join(os.tmpdir(), 'SenseNovaBridge');
+
+  var RATIOS = [
+    { label: '自动', w: 0, h: 0 },
+    { label: '1:1', w: 1, h: 1 },
+    { label: '4:3', w: 4, h: 3 },
+    { label: '3:4', w: 3, h: 4 },
+    { label: '16:9', w: 16, h: 9 },
+    { label: '9:16', w: 9, h: 16 },
+    { label: '3:2', w: 3, h: 2 },
+    { label: '2:3', w: 2, h: 3 }
+  ];
+
+  var PRESETS = [
+    '保持主体完全不变，换成纯白无缝背景，柔光，电商主图',
+    '只新增指定元素，其余像素、背景、光影、颗粒完全不变，不要重绘已有内容',
+    '保持构图与主体，背景换成浅灰渐变，高级质感',
+    '去掉画面里的杂乱元素，保留产品细节，干净通透'
+  ];
+
+  var state = {
+    key: '',
+    ref: null,          // {path,w,h,x,y,rw,rh}
+    ratio: 0,
+    sizeClass: '2K',
+    sizeMode: 'fit',
+    enhance: false,
+    matchTex: true,
+    stretch: true,
+    watermark: false,
+    busy: false,
+    tmp: '',
+    doc: null,
+    proxy: ''
+  };
+
+  // ---------- 基础 ----------
+  function $(id) { return document.getElementById(id); }
+
+  function setStatus(msg, kind) {
+    var el = $('status');
+    el.textContent = msg;
+    el.className = 'status' + (kind ? ' ' + kind : '');
+  }
+
+  function setDot(kind) {
+    $('dot').className = 'dot' + (kind ? ' ' + kind : '');
+  }
+
+  // 关键步骤落一行日志，出问题时能回溯（不含 Key）
+  function logLine(s) {
+    try {
+      if (!state.tmp) return;
+      fs.appendFileSync(pathMod.join(state.tmp, 'log.txt'),
+        new Date().toISOString() + ' ' + s + '\r\n');
+    } catch (e) { }
+  }
+
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  // 读 PNG 头拿真实像素尺寸：判断有没有被缩放
+  function pngDim(buf) {
+    try {
+      if (buf && buf.length > 24 && buf.toString('ascii', 12, 16) === 'IHDR') {
+        return buf.readUInt32BE(16) + 'x' + buf.readUInt32BE(20);
+      }
+    } catch (e) { }
+    return '?';
+  }
+
+  function hostEval(js, timeout) {
+    return new Promise(function (resolve) {
+      if (!window.__adobe_cep__) { resolve('ERR:no-cep'); return; }
+      var done = false;
+      var timer = setTimeout(function () {
+        if (done) return;
+        done = true;
+        resolve('ERR:timeout');
+      }, timeout || 15000);
+      try {
+        window.__adobe_cep__.evalScript(js, function (r) {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve(String(r));
+        });
+      } catch (e) {
+        clearTimeout(timer);
+        if (!done) { done = true; resolve('ERR:' + e.message); }
+      }
+    });
+  }
+
+  function parse(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    var s = raw.trim();
+    if (s.charAt(0) !== '{') return null;
+    try { return JSON.parse(s); } catch (e) { return null; }
+  }
+
+  // ---------- Key ----------
+  function loadKey() {
+    try {
+      state.key = localStorage.getItem(KEY_STORE) || '';
+      $('key').value = state.key;
+      $('keyState').textContent = state.key ? '已保存' : '未保存';
+    } catch (e) { }
+  }
+
+  function saveKey() {
+    var v = String($('key').value || '').trim();
+    if (!/^sk-[A-Za-z0-9_\-]{8,}$/.test(v)) {
+      setStatus('Key 格式不对：应以 sk- 开头', 'bad');
+      return false;
+    }
+    state.key = v;
+    try { localStorage.setItem(KEY_STORE, v); } catch (e) { }
+    $('keyState').textContent = '已保存';
+    setStatus('Key 已保存在本机面板里', 'ok');
+    return true;
+  }
+
+  // ---------- 文档信息 / 回填区 ----------
+  function fillRect() {
+    if (!state.doc) return null;
+    if (state.doc.sel && state.doc.sel.w > 0 && state.doc.sel.h > 0) return state.doc.sel;
+    return { x: 0, y: 0, w: state.doc.w, h: state.doc.h };
+  }
+
+  function renderFill() {
+    var f = fillRect();
+    var el = $('fillInfo');
+    if (!f) { el.textContent = '未就绪'; return; }
+    el.textContent = f.w + '×' + f.h + (state.doc && state.doc.sel ? '（选区）' : '（整幅）');
+  }
+
+  async function refreshInfo() {
+    var raw = await hostEval('getInfo()', 8000);
+    var info = parse(raw);
+    if (!info || !info.doc) {
+      state.doc = null;
+      setDot('bad');
+      $('fillInfo').textContent = '没有打开的文档';
+      return false;
+    }
+    state.doc = info;
+    setDot('ok');
+    renderFill();
+    return true;
+  }
+
+  // ---------- 参考图 ----------
+  async function grabRef(mode) {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      var okDoc = await refreshInfo();
+      if (!okDoc) { setStatus('先在 Photoshop 里打开一张图', 'bad'); return; }
+      if (mode === 'selection' && !(state.doc.sel && state.doc.sel.w > 1)) {
+        setStatus('当前没有选区：用选框工具拉一个，或点「取整幅」', 'bad');
+        return;
+      }
+      setStatus('正在导出参考图…');
+      if (!state.tmp) state.tmp = String(await hostEval('tempDir()', 6000));
+      var out = pathMod.join(state.tmp, 'ref_' + Date.now() + '.png');
+      var raw = await hostEval(
+        'exportRef(' + JSON.stringify(mode) + ',' + JSON.stringify(out) + ',2048)',
+        30000
+      );
+      var r = parse(raw);
+      if (!r || !r.ok) {
+        setStatus('导出失败：' + (r ? '返回异常' : String(raw).slice(0, 120)), 'bad');
+        return;
+      }
+      state.ref = r;
+      $('refState').textContent = r.w + '×' + r.h;
+      $('refThumb').innerHTML = '';
+      var img = document.createElement('img');
+      img.src = 'file:///' + String(r.path).replace(/\\/g, '/').replace(/^\//, '');
+      $('refThumb').appendChild(img);
+      setStatus('参考图已就绪：' + r.w + '×' + r.h, 'ok');
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  function clearRef() {
+    state.ref = null;
+    $('refState').textContent = '无（走文生图）';
+    $('refThumb').innerHTML = '<span>有参考图时走 /images/edits，没有则走 /images/generations</span>';
+  }
+
+  // ---------- 尺寸 ----------
+  function pxSize() {
+    // 跟选区：按回填区实际像素出图，避免「2K 出图 → 缩小一半」带来的二次锐化
+    if (state.sizeMode === 'fit') {
+      var f = fillRect();
+      if (!f) return null;
+      var fw = Math.round(f.w / 32) * 32;
+      var fh = Math.round(f.h / 32) * 32;
+      fw = Math.max(512, Math.min(4096, fw));
+      fh = Math.max(512, Math.min(4096, fh));
+      return fw + 'x' + fh;
+    }
+    var r = RATIOS[state.ratio];
+    if (!r || !r.w) return null;
+    var long = state.sizeClass === '4K' ? 4096 : 2048;
+    var w, h;
+    if (r.w >= r.h) { w = long; h = long * r.h / r.w; }
+    else { h = long; w = long * r.w / r.h; }
+    w = Math.round(w / 32) * 32;
+    h = Math.round(h / 32) * 32;
+    w = Math.max(512, Math.min(4096, w));
+    h = Math.max(512, Math.min(4096, h));
+    return w + 'x' + h;
+  }
+
+  function renderChips() {
+    var box = $('ratios');
+    box.innerHTML = '';
+    RATIOS.forEach(function (r, i) {
+      var c = document.createElement('span');
+      c.className = 'chip' + (i === state.ratio ? ' on' : '');
+      c.textContent = r.label;
+      c.onclick = function () { state.ratio = i; renderChips(); };
+      box.appendChild(c);
+    });
+    $('ratioHint').textContent = RATIOS[state.ratio].label;
+
+    var sb = $('sizes');
+    sb.innerHTML = '';
+    [{ k: 'fit', l: '跟选区' }, { k: '2K', l: '2K' }, { k: '4K', l: '4K' }].forEach(function (m) {
+      var c = document.createElement('span');
+      c.className = 'chip' + (m.k === state.sizeMode ? ' on' : '');
+      c.textContent = m.l;
+      c.title = m.k === 'fit' ? '按回填区像素出图，不做缩放' : ('长边 ' + m.k);
+      c.onclick = function () {
+        state.sizeMode = m.k;
+        if (m.k !== 'fit') state.sizeClass = m.k;
+        renderChips();
+      };
+      sb.appendChild(c);
+    });
+  }
+
+  // ---------- HTTP ----------
+  function apiError(status, body) {
+    var msg = '';
+    try {
+      var j = JSON.parse(body);
+      msg = (j.error && (j.error.message || j.error.code)) || j.message || '';
+    } catch (e) { msg = String(body || '').slice(0, 160); }
+    if (status === 401 || status === 403) return 'Key 无效或没有权限（HTTP ' + status + '）';
+    if (status === 429) return '触发限流或额度用完（HTTP 429）' + (msg ? '：' + msg : '');
+    return 'HTTP ' + status + (msg ? '：' + msg : '');
+  }
+
+  function apiPostNode(endpoint, body) {
+    return new Promise(function (resolve, reject) {
+      var payload = Buffer.from(JSON.stringify(body), 'utf8');
+      var req = https.request({
+        hostname: API_HOST,
+        port: 443,
+        path: '/v1/images/' + endpoint,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': payload.length,
+          'Authorization': 'Bearer ' + state.key
+        }
+      }, function (res) {
+        var chunks = [];
+        res.on('data', function (c) { chunks.push(c); });
+        res.on('end', function () {
+          var text = Buffer.concat(chunks).toString('utf8');
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            try { resolve(JSON.parse(text)); }
+            catch (e) {
+              var e1 = new Error('返回不是 JSON：' + text.slice(0, 120));
+              e1.apiError = true;
+              reject(e1);
+            }
+          } else {
+            var e2 = new Error(apiError(res.statusCode, text));
+            e2.apiError = true;
+            reject(e2);
+          }
+        });
+      });
+      req.setTimeout(240000, function () { req.destroy(new Error('请求超时（240s）')); });
+      req.on('error', function (e) { reject(e); });
+      req.write(payload);
+      req.end();
+    });
+  }
+
+  // 本机安全软件会按进程拦网：CEP 直连报 EACCES，而系统进程能通
+  function apiBlocked(e) {
+    var c = e && e.code;
+    return c === 'EACCES' || c === 'EPERM' || c === 'ENETUNREACH' ||
+      c === 'EHOSTUNREACH' || c === 'ECONNREFUSED' || c === 'ECONNRESET';
+  }
+
+  // 备用通道：交给 powershell 子进程发请求，Key 只放环境变量，不进命令行
+  function apiPostPs(endpoint, body) {
+    return new Promise(function (resolve, reject) {
+      if (!state.tmp) { reject(new Error('临时目录未就绪')); return; }
+      var ext = EXT;
+      if (!ext) {
+        try { ext = String(window.__adobe_cep__.getSystemPath('extension')); } catch (e) { }
+      }
+      if (!ext) { reject(new Error('取不到插件目录')); return; }
+
+      var tag = Date.now() + '_' + Math.floor(Math.random() * 1000);
+      var bf = pathMod.join(state.tmp, 'api_' + tag + '.json');
+      var of = pathMod.join(state.tmp, 'api_' + tag + '.out');
+
+      fs.writeFileSync(bf, JSON.stringify(body), 'utf8');
+      try { logLine('ps post ' + endpoint + ' body=' + fs.statSync(bf).size + 'B'); } catch (e) { }
+
+      var env = Object.assign({}, process.env);
+      env.SNB_KEY = state.key;
+
+      var p = cp.spawn(POWERSHELL, [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', pathMod.join(ext, 'api.ps1'),
+        '-Endpoint', endpoint,
+        '-BodyFile', bf,
+        '-OutFile', of
+      ], { windowsHide: true, env: env });
+
+      var timer = setTimeout(function () {
+        try { p.kill(); } catch (e) { }
+        reject(new Error('系统通道超时（300s）'));
+      }, 300000);
+
+      p.on('error', function (e) {
+        clearTimeout(timer);
+        reject(new Error('拉不起系统通道：' + e.message));
+      });
+
+      p.on('close', function (exitCode) {
+        clearTimeout(timer);
+        try { fs.unlinkSync(bf); } catch (e) { }
+
+        var errFile = of + '.err';
+        var outSize = -1;
+        try { if (fs.existsSync(of)) outSize = fs.statSync(of).size; } catch (e) { }
+        logLine('ps ' + endpoint + ' exit=' + exitCode + ' out=' + outSize);
+
+        if (fs.existsSync(errFile)) {
+          var raw = '';
+          try { raw = fs.readFileSync(errFile, 'utf8').replace(/^\uFEFF/, ''); } catch (e) { }
+          try { fs.unlinkSync(errFile); } catch (e) { }
+          var i = raw.indexOf('|');
+          var code = parseInt(raw.slice(0, i), 10) || 0;
+          var msg = i >= 0 ? raw.slice(i + 1) : raw;
+          logLine('ps err code=' + code + ' msg=' + msg.slice(0, 200));
+          if (code) reject(new Error(apiError(code, msg)));
+          else reject(new Error(msg || '系统通道失败'));
+          return;
+        }
+
+        if (outSize < 0) {
+          var why = (exitCode === 0 || exitCode === 1)
+            ? '系统通道没产出文件（exit=' + exitCode + '）'
+            : '系统通道被拦截（exit=' + exitCode + '）：安全软件禁止面板启动子进程';
+          reject(new Error(why));
+          return;
+        }
+
+        try {
+          var txt = fs.readFileSync(of, 'utf8').replace(/^\uFEFF/, '').trim();
+          fs.unlinkSync(of);
+          if (!txt) {
+            reject(new Error('系统通道返回空内容（exit=' + exitCode + '）'));
+            return;
+          }
+          try {
+            resolve(JSON.parse(txt));
+          } catch (e3) {
+            reject(new Error('系统通道返回的不是 JSON：' + txt.slice(0, 120)));
+          }
+        } catch (e4) {
+          reject(new Error('系统通道读取失败：' + e4.message));
+        }
+      });
+    });
+  }
+
+  // ---------- 代理隧道通道 ----------
+  // 安全软件按进程拦外网时，连本机代理通常是放行的；让代理去建 443 隧道。
+  function proxyCandidates() {
+    var out = [];
+    [process.env.HTTPS_PROXY, process.env.https_proxy,
+     process.env.HTTP_PROXY, process.env.http_proxy].forEach(function (v) {
+      if (!v) return;
+      var m = String(v).match(/(?:https?:\/\/)?([^:\/]+):(\d+)/);
+      if (m) out.push([m[1], parseInt(m[2], 10)]);
+    });
+    [['127.0.0.1', 10808], ['127.0.0.1', 7890], ['127.0.0.1', 10809], ['127.0.0.1', 7897]]
+      .forEach(function (p) {
+        for (var i = 0; i < out.length; i++) if (out[i][0] === p[0] && out[i][1] === p[1]) return;
+        out.push(p);
+      });
+    return out;
+  }
+
+  function dechunk(buf) {
+    var parts = [];
+    var i = 0;
+    while (i < buf.length) {
+      var j = buf.indexOf('\r\n', i);
+      if (j < 0) break;
+      var size = parseInt(buf.slice(i, j).toString('ascii'), 16);
+      if (!isFinite(size) || size <= 0) break;
+      parts.push(buf.slice(j + 2, j + 2 + size));
+      i = j + 2 + size + 2;
+    }
+    return parts.length ? Buffer.concat(parts) : buf;
+  }
+
+  function proxyPost(host, port, endpoint, body) {
+    return new Promise(function (resolve, reject) {
+      var payload = Buffer.from(JSON.stringify(body), 'utf8');
+      var req = http.request({
+        host: host, port: port, method: 'CONNECT',
+        path: API_HOST + ':443'
+      }, function () { });
+      var settled = false;
+      function fail(e) { if (settled) return; settled = true; reject(e); }
+
+      req.setTimeout(12000, function () { req.destroy(); fail(new Error('代理连接超时')); });
+
+      req.on('connect', function (res, socket) {
+        if (res.statusCode !== 200) {
+          socket.destroy();
+          fail(new Error('代理拒绝 CONNECT ' + res.statusCode));
+          return;
+        }
+        var s = tls.connect({ socket: socket, servername: API_HOST }, function () {
+          var head = 'POST /v1/images/' + endpoint + ' HTTP/1.1\r\n' +
+            'Host: ' + API_HOST + '\r\n' +
+            'Authorization: Bearer ' + state.key + '\r\n' +
+            'Content-Type: application/json\r\n' +
+            'Content-Length: ' + payload.length + '\r\n' +
+            'Connection: close\r\n\r\n';
+          s.write(head);
+          s.write(payload);
+        });
+
+        var chunks = [];
+        s.on('data', function (d) { chunks.push(d); });
+        s.on('error', fail);
+        s.on('end', function () {
+          if (settled) return;
+          var raw = Buffer.concat(chunks);
+          var sep = raw.indexOf('\r\n\r\n');
+          if (sep < 0) { fail(new Error('代理返回格式异常')); return; }
+          var headTxt = raw.slice(0, sep).toString('utf8');
+          var bodyBuf = raw.slice(sep + 4);
+          var lines = headTxt.split('\r\n');
+          var status = parseInt((lines[0] || '').split(' ')[1], 10) || 0;
+          var chunked = /transfer-encoding:\s*chunked/i.test(headTxt);
+          if (chunked) bodyBuf = dechunk(bodyBuf);
+          var text = bodyBuf.toString('utf8');
+          settled = true;
+          if (status >= 200 && status < 300) {
+            try { resolve(JSON.parse(text)); }
+            catch (e) { reject(new Error('返回不是 JSON：' + text.slice(0, 120))); }
+          } else {
+            var err = new Error(apiError(status, text));
+            err.apiError = true;
+            reject(err);
+          }
+        });
+      });
+
+      req.on('error', fail);
+      req.end();
+    });
+  }
+
+  function proxyGet(host, port, url) {
+    return new Promise(function (resolve, reject) {
+      var u;
+      try { u = new URL(url); } catch (e) { reject(new Error('图片地址无效')); return; }
+
+      var req = http.request({
+        host: host, port: port, method: 'CONNECT',
+        path: u.hostname + ':443'
+      }, function () { });
+      var settled = false;
+      function fail(e) { if (!settled) { settled = true; reject(e); } }
+
+      req.setTimeout(12000, function () { req.destroy(); fail(new Error('代理连接超时')); });
+
+      req.on('connect', function (res, socket) {
+        if (res.statusCode !== 200) { socket.destroy(); fail(new Error('代理拒绝 CONNECT')); return; }
+        var s = tls.connect({ socket: socket, servername: u.hostname }, function () {
+          s.write('GET ' + u.pathname + (u.search || '') + ' HTTP/1.1\r\n' +
+            'Host: ' + u.hostname + '\r\n' +
+            'Accept: image/*\r\n' +
+            'Connection: close\r\n\r\n');
+        });
+        var chunks = [];
+        s.on('data', function (d) { chunks.push(d); });
+        s.on('error', fail);
+        s.on('end', function () {
+          if (settled) return;
+          var raw = Buffer.concat(chunks);
+          var sep = raw.indexOf('\r\n\r\n');
+          if (sep < 0) { fail(new Error('代理返回格式异常')); return; }
+          var headTxt = raw.slice(0, sep).toString('utf8');
+          var status = parseInt((headTxt.split('\r\n')[0] || '').split(' ')[1], 10) || 0;
+          var body = raw.slice(sep + 4);
+          if (/transfer-encoding:\s*chunked/i.test(headTxt)) body = dechunk(body);
+          settled = true;
+          if (status === 200 && body.length) resolve(body);
+          else reject(new Error('下载失败 HTTP ' + status));
+        });
+      });
+
+      req.on('error', fail);
+      req.end();
+    });
+  }
+
+  function apiPostProxy(endpoint, body) {    var list = state.proxy ? [state.proxy] : proxyCandidates();
+    var chain = Promise.reject(new Error('no proxy'));
+    list.forEach(function (cand) {
+      var h = typeof cand === 'string' ? cand.split(':')[0] : cand[0];
+      var p = typeof cand === 'string' ? parseInt(cand.split(':')[1], 10) : cand[1];
+      chain = chain.catch(function (err) {
+        // 401/400 这类是接口答复，不是代理不可用，直接上抛，别继续换端口
+        if (err && err.apiError) throw err;
+        return proxyPost(h, p, endpoint, body).then(function (r) {
+          state.proxy = h + ':' + p;
+          logLine('proxy ok ' + h + ':' + p);
+          return r;
+        });
+      });
+    });
+    return chain;
+  }
+
+  function apiPost(endpoint, body) {
+    return apiPostNode(endpoint, body).catch(function (e) {
+      if (e && e.apiError) throw e;
+      if (!apiBlocked(e)) throw e;
+      logLine('direct blocked ' + (e.code || e.message));
+      setStatus('面板直连被拦，改走本机代理…');
+      return apiPostProxy(endpoint, body).catch(function (e2) {
+        if (e2 && e2.apiError) throw e2;
+        logLine('proxy fail ' + (e2 && e2.message));
+        setStatus('代理不通，改走系统通道…');
+        return apiPostPs(endpoint, body);
+      });
+    });
+  }
+
+  // 成片只给临时链接时：直连被拦就交给系统通道下载
+  function downloadBinary(url) {
+    return httpsGetBinary(url).catch(function (e) {
+      if (!apiBlocked(e)) throw e;
+      logLine('download blocked ' + (e.code || e.message));
+      var list = state.proxy ? [state.proxy] : proxyCandidates();
+      var chain = Promise.reject(new Error('no proxy'));
+      list.forEach(function (cand) {
+        var h = typeof cand === 'string' ? cand.split(':')[0] : cand[0];
+        var p = typeof cand === 'string' ? parseInt(cand.split(':')[1], 10) : cand[1];
+        chain = chain.catch(function () { return proxyGet(h, p, url); });
+      });
+      return chain.catch(function (e2) {
+        logLine('download proxy fail ' + (e2 && e2.message));
+        return downloadViaPs(url);
+      });
+    });
+  }
+
+  function downloadViaPs(url) {
+    return new Promise(function (resolve, reject) {
+        if (!state.tmp) { reject(new Error('临时目录未就绪')); return; }
+        var ext = EXT;
+        if (!ext) {
+          try { ext = String(window.__adobe_cep__.getSystemPath('extension')); } catch (e2) { }
+        }
+        if (!ext) { reject(new Error('取不到插件目录')); return; }
+
+        var out = pathMod.join(state.tmp, 'dl_' + Date.now() + '.bin');
+        var p = cp.spawn(POWERSHELL, [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass',
+          '-File', pathMod.join(ext, 'api.ps1'),
+          '-Url', url,
+          '-OutFile', out
+        ], { windowsHide: true });
+
+        var timer = setTimeout(function () {
+          try { p.kill(); } catch (e3) { }
+          reject(new Error('系统通道下载超时'));
+        }, 300000);
+
+        p.on('error', function (e4) {
+          clearTimeout(timer);
+          reject(new Error('拉不起系统通道：' + e4.message));
+        });
+
+        p.on('close', function () {
+          clearTimeout(timer);
+          try {
+            if (fs.existsSync(out + '.err')) {
+              var msg = fs.readFileSync(out + '.err', 'utf8');
+              fs.unlinkSync(out + '.err');
+              reject(new Error('下载失败：' + msg.slice(0, 120)));
+              return;
+            }
+            var buf = fs.readFileSync(out);
+            fs.unlinkSync(out);
+            if (buf.length < 20000) { reject(new Error('图片数据异常（' + buf.length + ' 字节）')); return; }
+            resolve(buf);
+          } catch (e5) {
+            reject(new Error('系统通道下载异常'));
+          }
+        });
+      });
+  }
+
+  function httpsGetBinary(url) {
+    return new Promise(function (resolve, reject) {
+      var u;
+      try { u = new URL(url); } catch (e) { reject(new Error('图片地址无效')); return; }
+      https.get({
+        hostname: u.hostname,
+        path: u.pathname + (u.search || ''),
+        headers: { 'Accept': 'image/*' }
+      }, function (res) {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          httpsGetBinary(res.headers.location).then(resolve, reject);
+          return;
+        }
+        if (res.statusCode !== 200) { reject(new Error('下载图片失败 HTTP ' + res.statusCode)); return; }
+        var chunks = [];
+        res.on('data', function (c) { chunks.push(c); });
+        res.on('end', function () { resolve(Buffer.concat(chunks)); });
+      }).on('error', reject);
+    });
+  }
+
+  // ---------- 主流程 ----------
+  function buildBody(prompt) {
+    var hasRef = !!state.ref;
+    var size = pxSize();
+    var body = {
+      model: MODEL,
+      prompt: prompt,
+      n: 1,
+      watermark: state.watermark,
+      prompt_extend: !!state.enhance,
+      response_format: 'b64_json'
+    };
+    if (hasRef) {
+      var b64 = fs.readFileSync(state.ref.path).toString('base64');
+      body.images = [{ image_url: 'data:image/png;base64,' + b64 }];
+      body.size = size || 'auto';
+    } else {
+      body.size = size || (state.sizeClass === '4K' ? '4K' : '2K');
+    }
+    return { body: body, hasRef: hasRef };
+  }
+
+  async function run() {
+    if (state.busy) { setStatus('上一步还在跑，稍等'); return; }
+    if (!state.key) { setStatus('先填 API Key', 'bad'); return; }
+    var prompt = String($('prompt').value || '').trim();
+    if (!prompt) { setStatus('提示词是空的', 'bad'); return; }
+    if (!(await refreshInfo())) { setStatus('没有打开的文档', 'bad'); return; }
+
+    state.busy = true;
+    var btn = $('run');
+    btn.disabled = true;
+    btn.classList.add('busy');
+    try {
+      if (!state.tmp) state.tmp = String(await hostEval('tempDir()', 6000));
+      var built = buildBody(prompt);
+      var endpoint = built.hasRef ? 'edits' : 'generations';
+      setStatus((built.hasRef ? '正在按参考图改图' : '正在文生图') + '（' + (built.body.size) + '）…');
+
+      var t0 = Date.now();
+      var res = await apiPost(endpoint, built.body);
+      var item = res && res.data && res.data[0];
+      if (!item) throw new Error('返回里没有图片');
+
+      var buf;
+      if (item.b64_json) {
+        buf = Buffer.from(item.b64_json, 'base64');
+      } else if (item.url) {
+        setStatus('已出图，正在下载…');
+        buf = await downloadBinary(item.url);
+      } else {
+        throw new Error('返回里既没有 b64_json 也没有 url');
+      }
+      if (!buf || buf.length < 20000) throw new Error('图片数据异常（' + (buf ? buf.length : 0) + ' 字节）');
+
+      var file = pathMod.join(state.tmp, 'shot_' + Date.now() + '.png');
+      fs.writeFileSync(file, buf);
+
+      var fill = fillRect();
+      var feather = parseInt($('feather').value, 10);
+      if (!isFinite(feather) || feather < 0) feather = 0;
+      if (feather > 80) feather = 80;
+
+      // 记录出图像素与回填区尺寸：两者一致说明没有缩放，锐度就只来自模型本身
+      logLine('img ' + pngDim(buf) + ' | fill ' + fill.w + 'x' + fill.h +
+        ' | feather ' + feather + ' | tex ' + (state.matchTex ? 1 : 0));
+
+      var raw = await hostEval(
+        'placeImage(' + JSON.stringify(file) + ',' +
+        fill.x + ',' + fill.y + ',' + fill.w + ',' + fill.h + ',' +
+        (state.stretch ? 'true' : 'false') + ',' + feather + ',' +
+        (state.matchTex ? 'true' : 'false') + ')',
+        60000
+      );
+      var r = parse(raw);
+      if (!r || !r.ok) throw new Error('回填失败：' + String(raw).slice(0, 120));
+
+      setStatus('完成 · ' + r.layer + ' · ' + r.w + '×' + r.h +
+        (r.masked ? ' · 羽化' : '') + (r.textured ? ' · 质感匹配' : '') +
+        ' · 用时 ' + ((Date.now() - t0) / 1000).toFixed(1) + 's', 'ok');
+      trimTemp();
+    } catch (e) {
+      setStatus('失败：' + e.message, 'bad');
+    } finally {
+      state.busy = false;
+      btn.disabled = false;
+      btn.classList.remove('busy');
+    }
+  }
+
+  async function testKey() {
+    if (state.busy) return;
+    if (!saveKey()) return;
+    state.busy = true;
+    setStatus('正在测试 Key（会消耗 1 次生成额度）…');
+    try {
+      var res = await apiPost('generations', {
+        model: MODEL,
+        prompt: '纯灰色背景，无任何文字',
+        n: 1,
+        size: '512x512',
+        watermark: true,
+        prompt_extend: false,
+        response_format: 'b64_json'
+      });
+      var ok = !!(res && res.data && res.data[0]);
+      setStatus(ok ? 'Key 可用，接口正常' : '返回异常，检查 Key', ok ? 'ok' : 'bad');
+    } catch (e) {
+      setStatus('测试失败：' + e.message, 'bad');
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  // ---------- 临时文件 ----------
+  function trimTemp() {
+    try {
+      if (!state.tmp || !fs.existsSync(state.tmp)) return;
+      var files = fs.readdirSync(state.tmp).filter(function (n) {
+        return /\.(png|jpg|jpeg)$/i.test(n);
+      });
+      files.sort();
+      var over = files.length - 30;
+      for (var i = 0; i < files.length; i++) {
+        var full = pathMod.join(state.tmp, files[i]);
+        var st = fs.statSync(full);
+        if (i < over || Date.now() - st.mtimeMs > 6 * 3600 * 1000) {
+          try { fs.unlinkSync(full); } catch (e) { }
+        }
+      }
+    } catch (e) { }
+  }
+
+  // ---------- 启动 ----------
+  async function boot() {
+    loadKey();
+    renderChips();
+    $('pLen').textContent = '0 字';
+
+    $('prompt').addEventListener('input', function () {
+      $('pLen').textContent = String($('prompt').value || '').length + ' 字';
+    });
+
+    if (!window.__adobe_cep__) {
+      setStatus('不在 Photoshop 面板里：请先按 README 安装，再从「窗口 → 扩展功能」打开', 'bad');
+      setDot('bad');
+      return;
+    }
+
+    var probe = await hostEval('typeof getInfo', 6000);
+    if (probe !== 'function') {
+      var ext = '';
+      try { ext = String(window.__adobe_cep__.getSystemPath('extension')).replace(/\\/g, '/'); } catch (e) { }
+      if (ext) {
+        EXT = ext;
+        await hostEval('$.evalFile(File(' + JSON.stringify(ext + '/host.jsx') + '))', 20000);
+      }
+      probe = await hostEval('typeof getInfo', 6000);
+    }
+    if (probe !== 'function') {
+      setStatus('host.jsx 没加载上：确认插件目录里有这个文件', 'bad');
+      setDot('bad');
+      return;
+    }
+
+    var td = await hostEval('tempDir()', 6000);
+    if (/^ERR/.test(td)) { setStatus('临时目录创建失败：' + td, 'bad'); return; }
+    state.tmp = td;
+
+    await refreshInfo();
+    setStatus('就绪 · 有选区就回填到选区，没有就整幅');
+
+    $('run').onclick = run;
+    $('saveKey').onclick = saveKey;
+    $('testKey').onclick = testKey;
+    $('clearKey').onclick = function () {
+      state.key = '';
+      try { localStorage.removeItem(KEY_STORE); } catch (e) { }
+      $('key').value = '';
+      $('keyState').textContent = '未保存';
+      setStatus('已清除 Key');
+    };
+    $('refSel').onclick = function () { grabRef('selection'); };
+    $('refDoc').onclick = function () { grabRef('document'); };
+    $('refClear').onclick = clearRef;
+    $('stretch').onchange = function () { state.stretch = $('stretch').checked; };
+    $('wm').onchange = function () { state.watermark = $('wm').checked; };
+    $('enhance').onchange = function () { state.enhance = $('enhance').checked; };
+    $('matchTex').onchange = function () { state.matchTex = $('matchTex').checked; };
+
+    PRESETS.forEach(function (p) {
+      var c = document.createElement('span');
+      c.className = 'chip';
+      c.textContent = p.length > 14 ? p.slice(0, 14) + '…' : p;
+      c.title = p;
+      c.onclick = function () {
+        $('prompt').value = p;
+        $('pLen').textContent = p.length + ' 字';
+      };
+      $('presets').appendChild(c);
+    });
+
+    setInterval(function () { if (!state.busy) refreshInfo(); }, 5000);
+    setTimeout(trimTemp, 2000);
+  }
+
+  boot();
+})();

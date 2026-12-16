@@ -1,0 +1,18 @@
+# 构建产物
+*.zip
+*.ccx
+*.zxp
+
+# 日志与临时文件
+*.log
+log.txt
+
+# Photoshop / 系统垃圾
+*.psd
+*.psb
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 依赖
+node_modules/

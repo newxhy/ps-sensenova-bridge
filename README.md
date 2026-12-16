@@ -44,7 +44,7 @@
 
 ## 安装
 
-**环境**：Windows + Photoshop 20.0 以上（2022 / 2023 / 2025 可用；本插件为 CEP 扩展，Mac 需另行适配）。
+**环境**：Windows + Photoshop 20.0 以上（仅在 PS 2022 上实测；2023 / 2025 按清单应兼容，未逐一验证）。本插件为 CEP 扩展，Mac 需另行适配。
 
 1. 下载 Release 里的 `ps-sensenova-bridge-vX.Y.Z.zip` 并解压
 2. 双击 `安装.bat`

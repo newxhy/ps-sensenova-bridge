@@ -1,5 +1,5 @@
 /* ============================================================
-   日日新 · 生图回填 v0.1.9
+   日日新 · 生图回填 v0.2.0
    面板 → Node(https) → 日日新 API → 本地 PNG → PS(JSX) 智能对象回填
    ============================================================ */
 (function () {
@@ -53,7 +53,8 @@
     tmp: '',
     doc: null,
     proxy: '',
-    layerOnly: true
+    layerOnly: true,
+    autoAlign: true
   };
   var statusBase = '';
   var statusKind = '';
@@ -92,6 +93,126 @@
       }
     } catch (e) { }
     return '?';
+  }
+
+  // ---------- 自动对齐：模型重绘会让内容轻微缩放/平移，回填前用配准把生成图对回参考图 ----------
+  function imageGrayFrom(path, tw, th) {
+    return new Promise(function (resolve) {
+      try {
+        var b64 = fs.readFileSync(path).toString('base64');
+        var img = new Image();
+        img.onload = function () {
+          try {
+            var cv = document.createElement('canvas');
+            cv.width = tw; cv.height = th;
+            var ctx = cv.getContext('2d');
+            ctx.drawImage(img, 0, 0, tw, th);
+            var px = ctx.getImageData(0, 0, tw, th).data;
+            var g = new Float32Array(tw * th);
+            for (var i = 0, j = 0; i < px.length; i += 4, j++) {
+              g[j] = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+            }
+            resolve({ w: tw, h: th, g: g });
+          } catch (e) { resolve(null); }
+        };
+        img.onerror = function () { resolve(null); };
+        img.src = 'data:image/png;base64,' + b64;
+      } catch (e) { resolve(null); }
+    });
+  }
+
+  // 在缩小图上做小块匹配 + RANSAC，求相似变换：生成图坐标 = s × 参考图坐标 + t
+  function estimateAlign(refPath, outPath, W, H) {
+    return new Promise(function (resolve) {
+      var tw = Math.min(223, W);
+      if (tw < 80) { resolve(null); return; }
+      var th = Math.round(tw * H / W);
+      if (th > 360) { tw = Math.max(80, Math.round(tw * 360 / th)); th = 360; }
+      if (th < 60) { resolve(null); return; }
+      Promise.all([imageGrayFrom(refPath, tw, th), imageGrayFrom(outPath, tw, th)]).then(function (rr) {
+        try {
+          if (!rr[0] || !rr[1]) { resolve(null); return; }
+          var A = rr[0].g, B = rr[1].g;
+          var PS = 24, HALF = 12, STEP = 16, SR = 6, NN = PS * PS;
+          var patch = new Float32Array(NN);
+          var matches = [];
+          for (var cy = HALF; cy + HALF <= th; cy += STEP) {
+            for (var cx = HALF; cx + HALF <= tw; cx += STEP) {
+              var sum = 0, sum2 = 0, k = 0;
+              for (var py = -HALF; py < HALF; py++) {
+                var base = (cy + py) * tw + cx - HALF;
+                for (var px = 0; px < PS; px++) { var v = A[base + px]; patch[k++] = v; sum += v; sum2 += v * v; }
+              }
+              var d0 = sum2 - sum * sum / NN;
+              if (d0 < 36 * NN) continue;
+              var best = -2, bdx = 0, bdy = 0;
+              for (var dy = -SR; dy <= SR; dy++) {
+                var y0 = cy + dy - HALF; if (y0 < 0 || y0 + PS > th) continue;
+                for (var dx = -SR; dx <= SR; dx++) {
+                  var x0 = cx + dx - HALF; if (x0 < 0 || x0 + PS > tw) continue;
+                  var qs = 0, qs2 = 0, cross = 0, k2 = 0;
+                  for (var yy = 0; yy < PS; yy++) {
+                    var off = (y0 + yy) * tw + x0;
+                    for (var xx = 0; xx < PS; xx++) {
+                      var q = B[off + xx]; qs += q; qs2 += q * q; cross += q * patch[k2++];
+                    }
+                  }
+                  var qd = qs2 - qs * qs / NN;
+                  if (qd <= 1e-6) continue;
+                  var corr = (cross - qs * sum / NN) / Math.sqrt(d0 * qd);
+                  if (corr > best) { best = corr; bdx = dx; bdy = dy; }
+                }
+              }
+              if (best > 0.93) matches.push([cx, cy, bdx, bdy]);
+            }
+          }
+          if (matches.length < 10) { resolve(null); return; }
+          var seed = 1234567;
+          function rnd() { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; }
+          var bestS = 1, bestTx = 0, bestTy = 0, bestCount = 0;
+          var iters = Math.min(3000, matches.length * matches.length * 3);
+          for (var it = 0; it < iters; it++) {
+            var i1 = Math.floor(rnd() * matches.length), i2 = Math.floor(rnd() * matches.length);
+            if (i1 === i2) continue;
+            var m1 = matches[i1], m2 = matches[i2];
+            var vx = m1[0] - m2[0], vy = m1[1] - m2[1]; var vd = vx * vx + vy * vy; if (vd < 64) continue;
+            var s = ((m1[0] + m1[2] - m2[0] - m2[2]) * vx + (m1[1] + m1[3] - m2[1] - m2[3]) * vy) / vd;
+            if (!(s > 0.95 && s < 1.05)) continue;
+            var tx = m1[0] + m1[2] - s * m1[0], ty = m1[1] + m1[3] - s * m1[1];
+            var cnt = 0;
+            for (var i3 = 0; i3 < matches.length; i3++) {
+              var m3 = matches[i3];
+              if (Math.abs(s * m3[0] + tx - m3[0] - m3[2]) <= 1.2 && Math.abs(s * m3[1] + ty - m3[1] - m3[3]) <= 1.2) cnt++;
+            }
+            if (cnt > bestCount) { bestCount = cnt; bestS = s; bestTx = tx; bestTy = ty; }
+          }
+          if (bestCount < 10) { resolve(null); return; }
+          var inl = [], s2 = bestS, tx2 = bestTx, ty2 = bestTy;
+          for (var round = 0; round < 3; round++) {
+            inl = [];
+            for (var i4 = 0; i4 < matches.length; i4++) {
+              var m4 = matches[i4];
+              if (Math.abs(s2 * m4[0] + tx2 - m4[0] - m4[2]) <= 1.3 && Math.abs(s2 * m4[1] + ty2 - m4[1] - m4[3]) <= 1.3) inl.push(m4);
+            }
+            if (inl.length < 8) { resolve(null); return; }
+            var mx = 0, my = 0, mu = 0, mv = 0;
+            for (var i5 = 0; i5 < inl.length; i5++) { var m5 = inl[i5]; mx += m5[0]; my += m5[1]; mu += m5[0] + m5[2]; mv += m5[1] + m5[3]; }
+            mx /= inl.length; my /= inl.length; mu /= inl.length; mv /= inl.length;
+            var num = 0, den = 0;
+            for (var i6 = 0; i6 < inl.length; i6++) {
+              var m6 = inl[i6]; var rx = m6[0] - mx, ry = m6[1] - my;
+              var ru = m6[0] + m6[2] - mu, rv = m6[1] + m6[3] - mv;
+              num += rx * ru + ry * rv; den += rx * rx + ry * ry;
+            }
+            if (den < 1) { resolve(null); return; }
+            s2 = num / den; tx2 = mu - s2 * mx; ty2 = mv - s2 * my;
+          }
+          var txF = tx2 * (W / tw), tyF = ty2 * (H / th);
+          if (Math.abs(1 - s2) > 0.06 || Math.abs(txF) > W * 0.08 || Math.abs(tyF) > H * 0.08) { resolve(null); return; }
+          resolve({ s: s2, tx: txF, ty: tyF, inliers: inl.length, matches: matches.length });
+        } catch (e) { resolve(null); }
+      }).catch(function () { resolve(null); });
+    });
   }
 
   function hostEval(js, timeout) {
@@ -780,7 +901,7 @@
 
       var file = pathMod.join(state.tmp, 'shot_' + Date.now() + '.png');
       fs.writeFileSync(file, buf);
-      setStatus('已出图，正在回填 Photoshop…');
+      setStatus('已出图，正在对齐并回填 Photoshop…');
 
       var feather = parseInt($('feather').value, 10);
       if (!isFinite(feather) || feather < 0) feather = 0;
@@ -790,9 +911,30 @@
       logLine('img ' + pngDim(buf) + ' | fill ' + fill.w + 'x' + fill.h +
         ' | feather ' + feather + ' | tex ' + (state.matchTex ? 1 : 0));
 
+      // 自动对齐：模型重绘常有 1~2% 的整体缩放/平移，直接回填会在羽化边界露接缝。
+      // 匹配出 s,t 后，不再按原 fill 矩形拉伸整张图，而是把整个图乘以 1/s
+      // 并平移到对齐位置（少掉的那几像素边缘由原图补上，所以不会留白）。
+      var pf = { x: fill.x, y: fill.y, w: fill.w, h: fill.h };
+      var alignNote = '';
+      if (state.autoAlign && state.ref) {
+        setStatus('已出图，正在自动对齐回填…');
+        try {
+          var al = await estimateAlign(state.ref.path, file, fill.w, fill.h);
+          if (al) {
+            pf = { x: fill.x - al.tx / al.s, y: fill.y - al.ty / al.s,
+                   w: fill.w / al.s, h: fill.h / al.s };
+            alignNote = ' · 对齐×' + al.s.toFixed(3);
+            logLine('align ok s=' + al.s.toFixed(4) + ' tx=' + al.tx.toFixed(2) +
+              ' ty=' + al.ty.toFixed(2) + ' inliers=' + al.inliers + '/' + al.matches);
+          } else {
+            logLine('align skip');
+          }
+        } catch (eAl) { logLine('align err ' + eAl.message); }
+      }
+
       var raw = await hostEval(
         'placeImage(' + JSON.stringify(file) + ',' +
-        fill.x + ',' + fill.y + ',' + fill.w + ',' + fill.h + ',' +
+        pf.x + ',' + pf.y + ',' + pf.w + ',' + pf.h + ',' +
         (state.stretch ? 'true' : 'false') + ',' + feather + ',' +
         (state.matchTex ? 'true' : 'false') + ',' + aboveId + ')',
         60000
@@ -804,6 +946,7 @@
       setStatus('完成 · ' + r.layer + ' · ' + r.w + '×' + r.h +
         (r.masked ? ' · 羽化' : '') + (r.textured ? ' · 质感匹配' : '') +
         (r.maskError ? ' · 羽化失败：' + String(r.maskError).slice(0, 60) : '') +
+        alignNote +
         ' · 用时 ' + ((Date.now() - t0) / 1000).toFixed(1) + 's', 'ok');
       trimTemp();
     } catch (e) {
@@ -915,6 +1058,7 @@
       refreshInfo();
       setStatus('取图范围已切换，请重新取参考图');
     };
+    $('autoAlign').onchange = function () { state.autoAlign = $('autoAlign').checked; };
     $('stretch').onchange = function () { state.stretch = $('stretch').checked; };
     $('wm').onchange = function () { state.watermark = $('wm').checked; };
     $('enhance').onchange = function () { state.enhance = $('enhance').checked; };

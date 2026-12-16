@@ -1,4 +1,4 @@
-# PS · photohsop 商汤日日新免费API生图编辑插件
+# PS · Photoshop 商汤日日新免费 API 生图编辑插件
 
 > 把**商汤日日新（SenseNova）**的图像生成与编辑能力接进 Photoshop：选区 → 参考图 → 出图 → 自动回填为智能对象。
 >

@@ -1,5 +1,5 @@
 /* ============================================================
-   日日新 · 生图回填 v0.1.8
+   日日新 · 生图回填 v0.1.9
    面板 → Node(https) → 日日新 API → 本地 PNG → PS(JSX) 智能对象回填
    ============================================================ */
 (function () {
@@ -235,21 +235,31 @@
     if (state.sizeMode === 'fit') {
       var f = fillRect();
       if (!f || f.w < 1 || f.h < 1) return null;
-      // 优先选一个与回填区**完全同比例**的合法尺寸（宽高都为 32 倍数）。
-      // 例：944×1680 → 1888×3360，回填时正好按 0.5 倍缩回，不会因比例不同而
-      // 被服务端裁/拉伸、把画面内容挪几个像素。没有同比例尺寸才退回凑 32。
-      var kw = 32 / gcd(f.w, 32);
-      var kh = 32 / gcd(f.h, 32);
-      var k = kw / gcd(kw, kh) * kh;
-      var ew = k * f.w, eh = k * f.h;
-      if (ew >= 512 && eh >= 512 && ew <= 4096 && eh <= 4096 &&
-          Math.max(ew, eh) / Math.min(ew, eh) <= 3.0001) {
-        return ew + 'x' + eh;
+      // 在 API 允许的合法尺寸里找「比例最接近回填区」的那个：
+      // 宽高都是 32 的倍数，512..4096，长宽比 <=3:1。
+      // 不能把两边单独 clamp 到 512（小选区会被拉扁/拉长：446×684 以前被
+      // 凑成 512×672，比例差 17%，回填后冰块左右全压扁、位置全偏）。
+      // 例：944×1680 → 1888×3360（2×，误差 0）；446×684 → 960×1472（误差 0.02%）。
+      // 面积上限 6×（至少给到 512²），避免小选区被选到 4096 级大图烧时间。
+      var bestW = 0, bestH = 0, bestErr = 1e9, bestDiff = 1e9;
+      var ar = f.w / f.h;
+      var maxArea = Math.max(512 * 512, f.w * f.h * 6);
+      for (var cw = 512; cw <= 4096; cw += 32) {
+        var ch = Math.round(cw * f.h / f.w / 32) * 32;
+        if (ch < 512 || ch > 4096) continue;
+        if (Math.max(cw, ch) > 3 * Math.min(cw, ch)) continue;
+        var area = cw * ch;
+        if (area > maxArea) continue;
+        var err = Math.abs((cw / ch) / ar - 1);
+        var diff = Math.abs(Math.log(area / (f.w * f.h)));
+        if (err < bestErr - 1e-12 || (Math.abs(err - bestErr) <= 1e-12 && diff < bestDiff)) {
+          bestW = cw; bestH = ch; bestErr = err; bestDiff = diff;
+        }
       }
-      var fw = Math.round(f.w / 32) * 32;
-      var fh = Math.round(f.h / 32) * 32;
-      fw = Math.max(512, Math.min(4096, fw));
-      fh = Math.max(512, Math.min(4096, fh));
+      if (bestW) return bestW + 'x' + bestH;
+      // 理论上不会走到：回填区比例 >3:1 时才可能没有合法尺寸，交回 server 报错更清楚
+      var fw = Math.max(512, Math.min(4096, Math.round(f.w / 32) * 32));
+      var fh = Math.max(512, Math.min(4096, Math.round(f.h / 32) * 32));
       return fw + 'x' + fh;
     }
     var r = RATIOS[state.ratio];

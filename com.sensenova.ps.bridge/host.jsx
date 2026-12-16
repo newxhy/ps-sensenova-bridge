@@ -1,4 +1,4 @@
-#target photoshop
+﻿#target photoshop
 /* ============================================================
    日日新 · 生图回填 —— Photoshop host script
    所有函数返回字符串（JSON 或状态码），供面板 evalScript 调用
@@ -153,6 +153,7 @@ function getInfo() {
         return _json({
             doc: true,
             name: String(d.name),
+            docId: d.id,
             w: s.w,
             h: s.h,
             sel: sel,
@@ -284,115 +285,145 @@ function placeImage(path, x, y, w, h, stretch, feather, matchTexture, aboveLayer
         var f = new File(path);
         if (!f.exists) return 'NO_FILE';
 
-        var srcDoc = app.open(f);
-        var layer = null;
+        var previousLayer = null;
+        try { previousLayer = target.activeLayer; } catch (ePrev) { }
+        var inserted = null;
+        var changedSelection = false;
+
         try {
-            layer = srcDoc.activeLayer.duplicate(target, ElementPlacement.PLACEATBEGINNING);
-        } catch (e) {
-            try { srcDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (e2) { }
-            return 'ERR:' + e.message;
-        }
-        try { srcDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (e3) { }
-
-        app.activeDocument = target;
-        target.activeLayer = layer;
-        try { layer.isBackgroundLayer = false; } catch (e4) { }
-
-        // 先转智能对象再缩放：非破坏，可反复改
-        var so = layer;
-        try {
-            executeAction(stringIDToTypeID('newPlacedLayer'), undefined, DialogModes.NO);
-            so = target.activeLayer;
-        } catch (e5) { }
-
-        var b0 = _bd(layer) || _bd(so);
-        if (!b0) return 'ERR:bad bounds';
-        var lw = b0[2] - b0[0];
-        var lh = b0[3] - b0[1];
-        if (!(lw > 0 && lh > 0)) return 'ERR:bad bounds';
-
-        var sx = w / lw;
-        var sy = h / lh;
-        var kx = stretch ? sx : Math.max(sx, sy);
-        var ky = stretch ? sy : Math.max(sx, sy);
-
-        if (Math.abs(kx - 1) > 0.0005 || Math.abs(ky - 1) > 0.0005) {
-            try { so.resize(kx * 100, ky * 100, AnchorPosition.TOPLEFT); } catch (e6) { }
-        }
-
-        var nb = _bd(so) || [b0[0], b0[1], b0[0] + lw * kx, b0[1] + lh * ky];
-        var nw = nb[2] - nb[0];
-        var nh = nb[3] - nb[1];
-        var tx = stretch ? x : (x + (w - nw) / 2);
-        var ty = stretch ? y : (y + (h - nh) / 2);
-        try { so.translate(tx - nb[0], ty - nb[1]); } catch (e7) { }
-
-        var t = new Date();
-        function p2(n) { return (n < 10 ? '0' : '') + n; }
-        so.name = 'AI回填 ' + p2(t.getHours()) + ':' + p2(t.getMinutes()) + ':' + p2(t.getSeconds());
-
-        // 质感匹配：模型出图没有镜头柔化和噪点，和实拍底图放一起会显得过锐。
-        // 0.5px 高斯模糊 + 1.5% 单色噪点，落到智能对象上会变成可随时关掉的智能滤镜。
-        var textured = false;
-        if (matchTexture) {
+            var srcDoc = app.open(f);
+            var layer = null;
             try {
-                so.applyGaussianBlur(UnitValue(0.5, 'px'));
-                textured = true;
-            } catch (eB) { }
-            try {
-                so.applyAddNoise(1.5, NoiseDistribution.GAUSSIAN, true);
-            } catch (eN) { }
-        }
-
-        // 边缘羽化：选区从边缘内缩 feather 像素再羽化，建蒙版，接缝就化了
-        var fpx = (typeof feather === 'number' && feather > 0) ? feather : 0;
-        var masked = false;
-        var maskError = '';
-        if (fpx > 0) {
-            try {
-                var fb = _bd(so) || nb;
-                var ds = _docSize(target);
-                var L = Math.max(0, fb[0]), T = Math.max(0, fb[1]);
-                var R = Math.min(ds.w, fb[2]), B = Math.min(ds.h, fb[3]);
-                if (R - L > 8 && B - T > 8) {
-                    var f = Math.min(fpx, Math.floor(Math.min(R - L, B - T) / 6));
-                    if (f >= 1) {
-                        // 直接把选区内缩 f 像素，再羽化。
-                        // PS 2022 对贴着画布边的「整幅选区」做 contract 不缩小
-                        // （bounds 仍是整幅），这样建出来的蒙版全是白的，等于没羽化。
-                        target.selection.select([[L + f, T + f], [R - f, T + f], [R - f, B - f], [L + f, B - f]]);
-                        target.selection.feather(UnitValue(f, 'px'));
-                        _maskFromSelection();
-                        masked = true;
-                    }
-                }
-            } catch (eM) {
-                // 不要静默吞掉：面板会把错误显示出来，排查时也看得到
-                maskError = String(eM && eM.message ? eM.message : eM);
+                layer = srcDoc.activeLayer.duplicate(target, ElementPlacement.PLACEATBEGINNING);
+                inserted = layer;
+            } finally {
+                try { srcDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (e3) { }
             }
-            try { target.selection.deselect(); } catch (eD) { }
-        }
+            if (!layer) throw new Error('没有可贴入的图层');
 
-        // 图层回填：留在源图层所在组里、紧贴源图层上方；只动这一层，不覆盖上面的文字/瓶等层
-        var resultName = String(so.name);
-        if (aboveLayerId) {
+            app.activeDocument = target;
+            target.activeLayer = layer;
+            try { layer.isBackgroundLayer = false; } catch (e4) { }
+
+            // 先转智能对象再缩放：非破坏，可反复改。转不了就直接回滚，不把普通图层假装成回填成功
+            var so = layer;
             try {
+                executeAction(stringIDToTypeID('newPlacedLayer'), undefined, DialogModes.NO);
+                so = target.activeLayer;
+                inserted = so;
+            } catch (e5) {
+                throw new Error('转智能对象失败：' + e5.message);
+            }
+
+            var b0 = _bd(so) || _bd(layer);
+            if (!b0) throw new Error('不能读取生成图边界');
+            var lw = b0[2] - b0[0];
+            var lh = b0[3] - b0[1];
+            if (!(lw > 0 && lh > 0)) throw new Error('生成图边界无效');
+
+            var sx = w / lw;
+            var sy = h / lh;
+            var kx = stretch ? sx : Math.max(sx, sy);
+            var ky = stretch ? sy : Math.max(sx, sy);
+
+            if (Math.abs(kx - 1) > 0.0005 || Math.abs(ky - 1) > 0.0005) {
+                try {
+                    so.resize(kx * 100, ky * 100, AnchorPosition.TOPLEFT);
+                } catch (e6) {
+                    throw new Error('回填缩放失败：' + e6.message);
+                }
+            }
+
+            var nb = _bd(so) || [b0[0], b0[1], b0[0] + lw * kx, b0[1] + lh * ky];
+            var nw = nb[2] - nb[0];
+            var nh = nb[3] - nb[1];
+            var tx = stretch ? x : (x + (w - nw) / 2);
+            var ty = stretch ? y : (y + (h - nh) / 2);
+            try {
+                so.translate(tx - nb[0], ty - nb[1]);
+            } catch (e7) {
+                throw new Error('回填定位失败：' + e7.message);
+            }
+
+            var t = new Date();
+            function p2(n) { return (n < 10 ? '0' : '') + n; }
+            so.name = 'AI回填 ' + p2(t.getHours()) + ':' + p2(t.getMinutes()) + ':' + p2(t.getSeconds());
+
+            // 质感匹配：模型出图没有镜头柔化和噪点，和实拍底图放一起会显得过锐。
+            // 0.5px 高斯模糊 + 1.5% 单色噪点，落到智能对象上会变成可随时关掉的智能滤镜。
+            var textured = false;
+            if (matchTexture) {
+                try {
+                    so.applyGaussianBlur(UnitValue(0.5, 'px'));
+                    textured = true;
+                } catch (eB) { }
+                try {
+                    so.applyAddNoise(1.5, NoiseDistribution.GAUSSIAN, true);
+                } catch (eN) { }
+            }
+
+            // 边缘羽化：选区从边缘内缩 feather 像素再羽化，建蒙版，接缝就化了
+            var fpx = (typeof feather === 'number' && feather > 0) ? feather : 0;
+            var masked = false;
+            var maskError = '';
+            if (fpx > 0) {
+                try {
+                    var fb = _bd(so) || nb;
+                    var ds = _docSize(target);
+                    var L = Math.max(0, fb[0]), T = Math.max(0, fb[1]);
+                    var R = Math.min(ds.w, fb[2]), B = Math.min(ds.h, fb[3]);
+                    if (R - L > 8 && B - T > 8) {
+                        var fpx2 = Math.min(fpx, Math.floor(Math.min(R - L, B - T) / 6));
+                        if (fpx2 >= 1) {
+                            // 直接把选区内缩 f 像素，再羽化。
+                            // PS 2022 对贴着画布边的「整幅选区」做 contract 不缩小
+                            // （bounds 仍是整幅），这样建出来的蒙版全是白的，等于没羽化。
+                            changedSelection = true;
+                            target.selection.select([[L + fpx2, T + fpx2], [R - fpx2, T + fpx2], [R - fpx2, B - fpx2], [L + fpx2, B - fpx2]]);
+                            target.selection.feather(UnitValue(fpx2, 'px'));
+                            _maskFromSelection();
+                            masked = true;
+                        }
+                    }
+                } catch (eM) {
+                    // 不要静默吞掉：面板会把错误显示出来，排查时也看得到
+                    maskError = String(eM && eM.message ? eM.message : eM);
+                }
+                try { target.selection.deselect(); } catch (eD) { }
+            }
+
+            // 图层回填：留在源图层所在组里、紧贴源图层上方；只动这一层，不覆盖上面的文字/瓶等层
+            var resultName = String(so.name);
+            if (aboveLayerId) {
                 var anchorLayer = _findLayerById(target, aboveLayerId);
-                if (anchorLayer) {
+                if (!anchorLayer) throw new Error('源图层已不存在，已取消回填');
+                try {
                     so.move(anchorLayer, ElementPlacement.PLACEBEFORE);
                     try { target.activeLayer = so; } catch (eA) { }
+                } catch (eMove) {
+                    throw new Error('插入源图层上方失败：' + eMove.message);
                 }
-            } catch (eMove) { }
-        }
+            }
 
-        return _json({
-            ok: true,
-            layer: resultName,
-            w: Math.round(nw),
-            h: Math.round(nh),
-            masked: masked,
-            textured: textured,
-            maskError: maskError
-        });
+            return _json({
+                ok: true,
+                layer: resultName,
+                w: Math.round(nw),
+                h: Math.round(nh),
+                masked: masked,
+                textured: textured,
+                maskError: maskError
+            });
+        } catch (e) {
+            // 本次操作新插入的层是我们唯一的写入点：失败时移除它、恢复活动层，别留半成品
+            if (changedSelection) {
+                try { target.selection.deselect(); } catch (eD) { }
+            }
+            if (inserted) {
+                try { inserted.remove(); } catch (eR) { }
+            }
+            try { if (previousLayer) target.activeLayer = previousLayer; } catch (eA2) { }
+            return 'ERR:' + String(e && e.message ? e.message : e);
+        }
     });
 }

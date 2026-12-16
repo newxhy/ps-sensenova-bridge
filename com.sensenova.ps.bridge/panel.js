@@ -1,5 +1,5 @@
 /* ============================================================
-   日日新 · 生图回填 v0.2.1
+   日日新 · 生图回填 v0.2.2
    面板 → Node(https) → 日日新 API → 本地 PNG → PS(JSX) 智能对象回填
    ============================================================ */
 (function () {
@@ -62,6 +62,22 @@
   // ---------- 基础 ----------
   function $(id) { return document.getElementById(id); }
 
+  var BUSY_IDS = ['key', 'saveKey', 'testKey', 'clearKey', 'refSel', 'refDoc', 'refClear',
+    'layerOnly', 'autoAlign', 'prompt', 'stretch', 'wm', 'enhance', 'matchTex', 'feather', 'run'];
+  // 长任务期间把全部参数控件锁住：避免等待 20–40 秒时改 Key/图层/对齐/质感，导致请求与回填参数不一致
+  function setBusy(b) {
+    state.busy = !!b;
+    for (var i = 0; i < BUSY_IDS.length; i++) {
+      var el = $(BUSY_IDS[i]);
+      if (el) el.disabled = !!b;
+    }
+    var btn = $('run');
+    if (btn) {
+      btn.disabled = !!b;
+      btn.classList.toggle('busy', !!b);
+    }
+  }
+
   function setStatus(msg, kind) {
     statusBase = msg;
     statusKind = kind || '';
@@ -78,8 +94,15 @@
   function logLine(s) {
     try {
       if (!state.tmp) return;
-      fs.appendFileSync(pathMod.join(state.tmp, 'log.txt'),
+      var logFile = pathMod.join(state.tmp, 'log.txt');
+      fs.appendFileSync(logFile,
         new Date().toISOString() + ' ' + s + '\r\n');
+      // 长期使用不能无限涨：超过 2MB 就只留尾部约 1.2MB
+      var st = fs.statSync(logFile);
+      if (st.size > 2 * 1024 * 1024) {
+        var old = fs.readFileSync(logFile, 'utf8');
+        fs.writeFileSync(logFile, old.slice(-Math.floor(1.2 * 1024 * 1024)), 'utf8');
+      }
     } catch (e) { }
   }
 
@@ -270,6 +293,10 @@
   // ---------- 文档信息 / 回填区 ----------
   function fillRect() {
     if (!state.doc) return null;
+    // 回填区跟着「取参考图」时的矩形走：取完参考图后再改选区/切层，也不会让参考图和落点错位
+    if (state.ref && state.ref.rw > 0 && state.ref.rh > 0) {
+      return { x: state.ref.x, y: state.ref.y, w: state.ref.rw, h: state.ref.rh };
+    }
     if (state.doc.sel && state.doc.sel.w > 0 && state.doc.sel.h > 0) return state.doc.sel;
     if (state.layerOnly) {
       var lb = state.doc.layerBox;
@@ -283,7 +310,9 @@
     var f = fillRect();
     var el = $('fillInfo');
     if (!f) { el.textContent = '未就绪'; return; }
-    var tag = state.doc && state.doc.sel ? '（选区）' : (state.layerOnly ? '（当前层）' : '（整幅）');
+    var tag = state.ref
+      ? (state.ref.mode === 'selection' ? '（选区）' : (state.ref.layerOnly ? '（当前层）' : '（整幅）'))
+      : (state.doc && state.doc.sel ? '（选区）' : (state.layerOnly ? '（当前层）' : '（整幅）'));
     el.textContent = f.w + '×' + f.h + tag;
   }
 
@@ -305,7 +334,7 @@
   // ---------- 参考图 ----------
   async function grabRef(mode) {
     if (state.busy) return;
-    state.busy = true;
+    setBusy(true);
     try {
       var okDoc = await refreshInfo();
       if (!okDoc) { setStatus('先在 Photoshop 里打开一张图', 'bad'); return; }
@@ -330,7 +359,9 @@
         setStatus('导出失败：' + (r ? '返回异常' : String(raw).slice(0, 120)), 'bad');
         return;
       }
+      r.mode = mode;
       state.ref = r;
+      renderFill();
       $('refState').textContent = r.w + '×' + r.h;
       $('refThumb').innerHTML = '';
       var img = document.createElement('img');
@@ -338,7 +369,7 @@
       $('refThumb').appendChild(img);
       setStatus('参考图已就绪' + (r.layerOnly ? '（仅当前图层）' : '') + '：' + r.w + '×' + r.h, 'ok');
     } finally {
-      state.busy = false;
+      setBusy(false);
     }
   }
 
@@ -346,6 +377,7 @@
     state.ref = null;
     $('refState').textContent = '无（走文生图）';
     $('refThumb').innerHTML = '<span>有参考图时走 /images/edits，没有则走 /images/generations</span>';
+    renderFill();
   }
 
   // ---------- 尺寸 ----------
@@ -403,7 +435,7 @@
       var c = document.createElement('span');
       c.className = 'chip' + (i === state.ratio ? ' on' : '');
       c.textContent = r.label;
-      c.onclick = function () { state.ratio = i; renderChips(); };
+      c.onclick = function () { if (state.busy) return; state.ratio = i; renderChips(); };
       box.appendChild(c);
     });
     $('ratioHint').textContent = RATIOS[state.ratio].label;
@@ -416,6 +448,7 @@
       c.textContent = m.l;
       c.title = m.k === 'fit' ? '优先用与回填区完全同比例的合法尺寸，再精确缩回' : ('长边 ' + m.k);
       c.onclick = function () {
+        if (state.busy) return;
         state.sizeMode = m.k;
         if (m.k !== 'fit') state.sizeClass = m.k;
         renderChips();
@@ -502,13 +535,20 @@
       var env = Object.assign({}, process.env);
       env.SNB_KEY = state.key;
 
-      var p = cp.spawn(POWERSHELL, [
-        '-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', pathMod.join(ext, 'api.ps1'),
-        '-Endpoint', endpoint,
-        '-BodyFile', bf,
-        '-OutFile', of
-      ], { windowsHide: true, env: env });
+      var p;
+      try {
+        p = cp.spawn(POWERSHELL, [
+          '-NoProfile', '-ExecutionPolicy', 'Bypass',
+          '-File', pathMod.join(ext, 'api.ps1'),
+          '-Endpoint', endpoint,
+          '-BodyFile', bf,
+          '-OutFile', of
+        ], { windowsHide: true, env: env });
+      } catch (eSpawn) {
+        try { fs.unlinkSync(bf); } catch (e0) { }
+        reject(new Error('拉不起系统通道：' + eSpawn.message));
+        return;
+      }
 
       var timer = setTimeout(function () {
         try { p.kill(); } catch (e) { }
@@ -517,6 +557,7 @@
 
       p.on('error', function (e) {
         clearTimeout(timer);
+        try { fs.unlinkSync(bf); } catch (e0) { }
         reject(new Error('拉不起系统通道：' + e.message));
       });
 
@@ -611,7 +652,7 @@
       var settled = false;
       function fail(e) { if (settled) return; settled = true; reject(e); }
 
-      req.setTimeout(12000, function () { req.destroy(); fail(new Error('代理连接超时')); });
+      req.setTimeout(4000, function () { req.destroy(); fail(new Error('代理连接超时')); });
 
       req.on('connect', function (res, socket) {
         if (res.statusCode !== 200) {
@@ -674,7 +715,7 @@
       var settled = false;
       function fail(e) { if (!settled) { settled = true; reject(e); } }
 
-      req.setTimeout(12000, function () { req.destroy(); fail(new Error('代理连接超时')); });
+      req.setTimeout(4000, function () { req.destroy(); fail(new Error('代理连接超时')); });
 
       req.on('connect', function (res, socket) {
         if (res.statusCode !== 200) { socket.destroy(); fail(new Error('代理拒绝 CONNECT')); return; }
@@ -761,49 +802,82 @@
 
   function downloadViaPs(url) {
     return new Promise(function (resolve, reject) {
-        if (!state.tmp) { reject(new Error('临时目录未就绪')); return; }
-        var ext = EXT;
-        if (!ext) {
-          try { ext = String(window.__adobe_cep__.getSystemPath('extension')); } catch (e2) { }
-        }
-        if (!ext) { reject(new Error('取不到插件目录')); return; }
+      if (!state.tmp) { reject(new Error('临时目录未就绪')); return; }
+      var ext = EXT;
+      if (!ext) {
+        try { ext = String(window.__adobe_cep__.getSystemPath('extension')); } catch (e2) { }
+      }
+      if (!ext) { reject(new Error('取不到插件目录')); return; }
 
-        var out = pathMod.join(state.tmp, 'dl_' + Date.now() + '.bin');
-        var p = cp.spawn(POWERSHELL, [
+      var out = pathMod.join(state.tmp, 'dl_' + Date.now() + '.bin');
+      var timer = null;
+      var p = null;
+      var settled = false;
+      function cleanOut() {
+        try { if (fs.existsSync(out)) fs.unlinkSync(out); } catch (e) { }
+      }
+      function fail(msg) {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        cleanOut();
+        reject(new Error(msg));
+      }
+
+      try {
+        p = cp.spawn(POWERSHELL, [
           '-NoProfile', '-ExecutionPolicy', 'Bypass',
           '-File', pathMod.join(ext, 'api.ps1'),
           '-Url', url,
           '-OutFile', out
         ], { windowsHide: true });
+      } catch (eSpawn) {
+        fail('拉不起系统通道：' + eSpawn.message);
+        return;
+      }
 
-        var timer = setTimeout(function () {
-          try { p.kill(); } catch (e3) { }
-          reject(new Error('系统通道下载超时'));
-        }, 300000);
+      timer = setTimeout(function () {
+        try { p.kill(); } catch (e3) { }
+        fail('系统通道下载超时（300s）');
+      }, 300000);
 
-        p.on('error', function (e4) {
-          clearTimeout(timer);
-          reject(new Error('拉不起系统通道：' + e4.message));
-        });
-
-        p.on('close', function () {
-          clearTimeout(timer);
-          try {
-            if (fs.existsSync(out + '.err')) {
-              var msg = fs.readFileSync(out + '.err', 'utf8');
-              fs.unlinkSync(out + '.err');
-              reject(new Error('下载失败：' + msg.slice(0, 120)));
-              return;
-            }
-            var buf = fs.readFileSync(out);
-            fs.unlinkSync(out);
-            if (buf.length < 20000) { reject(new Error('图片数据异常（' + buf.length + ' 字节）')); return; }
-            resolve(buf);
-          } catch (e5) {
-            reject(new Error('系统通道下载异常'));
-          }
-        });
+      p.on('error', function (e4) {
+        fail('拉不起系统通道：' + e4.message);
       });
+
+      p.on('close', function (exitCode) {
+        if (settled) return;
+        clearTimeout(timer);
+        var errFile = out + '.err';
+        if (fs.existsSync(errFile)) {
+          var msg = '';
+          try { msg = fs.readFileSync(errFile, 'utf8'); } catch (e5) { }
+          try { fs.unlinkSync(errFile); } catch (e6) { }
+          fail('下载失败：' + String(msg || '（无错误详情）').slice(0, 120));
+          return;
+        }
+        // 不能假设失败时一定有 .err：先看退出码与产物，再读盘，否则会把真正的错误吞成“异常”
+        if (exitCode !== 0) {
+          fail('系统通道下载失败（exit=' + exitCode + '）');
+          return;
+        }
+        if (!fs.existsSync(out)) {
+          fail('系统通道下载失败：没有产出文件（exit=' + exitCode + '）');
+          return;
+        }
+        var buf;
+        try {
+          buf = fs.readFileSync(out);
+        } catch (e7) {
+          fail('系统通道下载读取失败：' + e7.message);
+          return;
+        }
+        cleanOut();
+        if (buf.length < 20000) { settled = true; reject(new Error('图片数据异常（' + buf.length + ' 字节）')); return; }
+        settled = true;
+        resolve(buf);
+      });
+    });
   }
 
   function httpsGetBinary(url) {
@@ -828,8 +902,8 @@
   }
 
   // ---------- 主流程 ----------
-  function buildBody(prompt) {
-    var hasRef = !!state.ref;
+  function buildBody(prompt, ref) {
+    var hasRef = !!ref;
     var size = pxSize();
     var body = {
       model: MODEL,
@@ -840,7 +914,7 @@
       response_format: 'b64_json'
     };
     if (hasRef) {
-      var b64 = fs.readFileSync(state.ref.path).toString('base64');
+      var b64 = fs.readFileSync(ref.path).toString('base64');
       body.images = [{ image_url: 'data:image/png;base64,' + b64 }];
       body.size = size || 'auto';
     } else {
@@ -861,10 +935,21 @@
       return;
     }
 
-    state.busy = true;
-    var btn = $('run');
-    btn.disabled = true;
-    btn.classList.add('busy');
+    // 本次任务使用独立快照：等待出图期间即使界面状态变化，也不会中途换参考图/对齐/回填参数
+    var task = {
+      ref: state.ref,
+      layerOnly: state.layerOnly,
+      autoAlign: state.autoAlign,
+      stretch: state.stretch,
+      matchTex: state.matchTex,
+      docId: state.doc.docId,
+      docW: state.doc.w,
+      docH: state.doc.h
+    };
+    var feather = parseInt($('feather').value, 10);
+    if (!isFinite(feather) || feather < 0) feather = 0;
+    if (feather > 80) feather = 80;
+    setBusy(true);
     var tick = null;
     try {
       if (!state.tmp) state.tmp = String(await hostEval('tempDir()', 6000));
@@ -873,8 +958,8 @@
       if (!fill || !(fill.w > 0 && fill.h > 0)) {
         throw new Error('当前图层是空的，或没有可回填的区域');
       }
-      var aboveId = (state.layerOnly && state.ref && state.ref.layerOnly && state.ref.layerId) ? state.ref.layerId : 0;
-      var built = buildBody(prompt);
+      var aboveId = (task.layerOnly && task.ref && task.ref.layerOnly && task.ref.layerId) ? task.ref.layerId : 0;
+      var built = buildBody(prompt, task.ref);
       var endpoint = built.hasRef ? 'edits' : 'generations';
       setStatus((built.hasRef ? '正在按参考图改图' : '正在文生图') + '（' + (built.body.size) + '）…');
 
@@ -903,40 +988,56 @@
       fs.writeFileSync(file, buf);
       setStatus('已出图，正在对齐并回填 Photoshop…');
 
-      var feather = parseInt($('feather').value, 10);
-      if (!isFinite(feather) || feather < 0) feather = 0;
-      if (feather > 80) feather = 80;
-
       // 记录出图像素与回填区尺寸：两者一致说明没有缩放，锐度就只来自模型本身
       logLine('img ' + pngDim(buf) + ' | fill ' + fill.w + 'x' + fill.h +
-        ' | feather ' + feather + ' | tex ' + (state.matchTex ? 1 : 0));
+        ' | feather ' + feather + ' | tex ' + (task.matchTex ? 1 : 0));
 
       // 自动对齐：模型重绘常有 1~2% 的整体缩放/平移，直接回填会在羽化边界露接缝。
       // 匹配出 s,t 后，不再按原 fill 矩形拉伸整张图，而是把整个图乘以 1/s
       // 并平移到对齐位置（少掉的那几像素边缘由原图补上，所以不会留白）。
       var pf = { x: fill.x, y: fill.y, w: fill.w, h: fill.h };
       var alignNote = '';
-      if (state.autoAlign && state.ref) {
+      if (task.autoAlign && task.ref) {
         setStatus('已出图，正在自动对齐回填…');
         try {
-          var al = await estimateAlign(state.ref.path, file, fill.w, fill.h);
-          if (al) {
-            pf = { x: fill.x - al.tx / al.s, y: fill.y - al.ty / al.s,
-                   w: fill.w / al.s, h: fill.h / al.s };
-            alignNote = ' · 对齐×' + al.s.toFixed(3);
-            logLine('align ok s=' + al.s.toFixed(4) + ' tx=' + al.tx.toFixed(2) +
-              ' ty=' + al.ty.toFixed(2) + ' inliers=' + al.inliers + '/' + al.matches);
+          // estimateAlign 会把两张图都压到回填区的 W:H。stretch=true 时这个非等比拉伸也会
+          // 真实发生在回填里，坐标一致；stretch=false 则是「等比覆盖、居中裁切」，比例不同时
+          // 不能拿被拉伸过的配准结果去算缩放/位移，宁可跳过对齐，也不能错位。
+          var od = pngDim(buf).split('x');
+          var oW = parseInt(od[0], 10) || 0;
+          var oH = parseInt(od[1], 10) || 0;
+          var aspectMismatch = !task.stretch && oW > 0 && oH > 0 &&
+            Math.abs((oW / oH) / (fill.w / fill.h) - 1) > 0.005;
+          if (aspectMismatch) {
+            logLine('align skip: stretch=false and output aspect ' + oW + 'x' + oH +
+              ' differs from fill ' + fill.w + 'x' + fill.h);
           } else {
-            logLine('align skip');
+            var al = await estimateAlign(task.ref.path, file, fill.w, fill.h);
+            if (al) {
+              pf = { x: fill.x - al.tx / al.s, y: fill.y - al.ty / al.s,
+                     w: fill.w / al.s, h: fill.h / al.s };
+              alignNote = ' · 对齐×' + al.s.toFixed(3);
+              logLine('align ok s=' + al.s.toFixed(4) + ' tx=' + al.tx.toFixed(2) +
+                ' ty=' + al.ty.toFixed(2) + ' inliers=' + al.inliers + '/' + al.matches);
+            } else {
+              logLine('align skip');
+            }
           }
         } catch (eAl) { logLine('align err ' + eAl.message); }
+      }
+
+      // 等待期间的文档切换/画布缩放保护：回填坐标是按开始时的文档算的，不对就绝不落层
+      var nowInfo = parse(await hostEval('getInfo()', 8000));
+      if (!nowInfo || !nowInfo.doc || nowInfo.docId !== task.docId ||
+          nowInfo.w !== task.docW || nowInfo.h !== task.docH) {
+        throw new Error('等待期间 Photoshop 文档或画布已变化，已停止回填');
       }
 
       var raw = await hostEval(
         'placeImage(' + JSON.stringify(file) + ',' +
         pf.x + ',' + pf.y + ',' + pf.w + ',' + pf.h + ',' +
-        (state.stretch ? 'true' : 'false') + ',' + feather + ',' +
-        (state.matchTex ? 'true' : 'false') + ',' + aboveId + ')',
+        (task.stretch ? 'true' : 'false') + ',' + feather + ',' +
+        (task.matchTex ? 'true' : 'false') + ',' + aboveId + ')',
         60000
       );
       var r = parse(raw);
@@ -953,16 +1054,14 @@
       setStatus('失败：' + e.message, 'bad');
     } finally {
       if (tick) clearInterval(tick);
-      state.busy = false;
-      btn.disabled = false;
-      btn.classList.remove('busy');
+      setBusy(false);
     }
   }
 
   async function testKey() {
     if (state.busy) return;
     if (!saveKey()) return;
-    state.busy = true;
+    setBusy(true);
     setStatus('正在测试 Key（会消耗 1 次生成额度）…');
     try {
       var res = await apiPost('generations', {
@@ -979,7 +1078,7 @@
     } catch (e) {
       setStatus('测试失败：' + e.message, 'bad');
     } finally {
-      state.busy = false;
+      setBusy(false);
     }
   }
 
@@ -988,14 +1087,18 @@
     try {
       if (!state.tmp || !fs.existsSync(state.tmp)) return;
       var files = fs.readdirSync(state.tmp).filter(function (n) {
-        return /\.(png|jpg|jpeg)$/i.test(n);
+        return /\.(png|jpg|jpeg|bin|json|out|err)$/i.test(n);
       });
       files.sort();
-      var over = files.length - 30;
+      var imgs = files.filter(function (n) { return /\.(png|jpg|jpeg)$/i.test(n); });
+      var over = imgs.length - 30;
       for (var i = 0; i < files.length; i++) {
         var full = pathMod.join(state.tmp, files[i]);
         var st = fs.statSync(full);
-        if (i < over || Date.now() - st.mtimeMs > 6 * 3600 * 1000) {
+        var old = Date.now() - st.mtimeMs > 6 * 3600 * 1000;
+        var isImage = /\.(png|jpg|jpeg)$/i.test(files[i]);
+        var overCount = isImage && imgs.indexOf(files[i]) < over;
+        if (isImage ? (overCount || old) : old) {
           try { fs.unlinkSync(full); } catch (e) { }
         }
       }

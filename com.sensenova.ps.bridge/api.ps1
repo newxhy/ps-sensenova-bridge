@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Endpoint,
     [string]$BodyFile,
     [string]$OutFile,
@@ -10,6 +10,10 @@ param(
 # 响应一律用 -OutFile 原样落盘，不在 PowerShell 里转字符串，避免编码/类型问题。
 $ErrorActionPreference = 'Stop'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+if ([string]::IsNullOrWhiteSpace($OutFile)) {
+    [Console]::Error.WriteLine('缺少 -OutFile')
+    exit 2
+}
 
 # 老版本 PowerShell 默认可能不走 TLS 1.2，显式指定，避免「基础连接已关闭」
 try {
@@ -22,6 +26,16 @@ function Fail($code, $text) {
     } catch { }
     [System.IO.File]::WriteAllText($OutFile + '.err', ($code.ToString() + '|' + $text), $utf8NoBom)
     exit 1
+}
+
+# 参数校验：不要等 Invoke-WebRequest / WriteAllText 才抛出难懂的底层异常
+if ([string]::IsNullOrWhiteSpace($Url)) {
+    if ([string]::IsNullOrWhiteSpace($Endpoint) -or [string]::IsNullOrWhiteSpace($BodyFile)) {
+        Fail 0 '缺少 -Endpoint 或 -BodyFile'
+    }
+    if (-not (Test-Path -LiteralPath $BodyFile)) {
+        Fail 0 'BodyFile 不存在'
+    }
 }
 
 # 纯下载模式（成片只给了临时链接时用）

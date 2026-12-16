@@ -11,7 +11,7 @@
   <header class="hdr">
     <span class="brand">日日新<b>生图回填</b></span>
     <span class="dot" id="dot"></span>
-    <span class="ver">v0.1.7</span>
+    <span class="ver">v0.1.8</span>
   </header>
 
   <section class="block">
@@ -38,6 +38,9 @@
       <button id="refSel" class="grow">取选区</button>
       <button id="refDoc" class="grow">取整幅</button>
       <button id="refClear" class="ghost">清除</button>
+    </div>
+    <div class="row">
+      <label class="chk" title="只导出当前选中的图层（或图层组）的像素，结果也只改它并插在它上方；其他图层不用隐藏。取消勾选则旧版做法：把可见图层拍成合成图。"><input type="checkbox" id="layerOnly" checked />仅当前图层（不拍可见合成）</label>
     </div>
     <div class="thumb" id="refThumb"><span>有参考图时走 /images/edits，没有则走 /images/generations</span></div>
   </section>

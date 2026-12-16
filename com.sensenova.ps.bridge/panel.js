@@ -1,5 +1,5 @@
 /* ============================================================
-   日日新 · 生图回填 v0.1.7
+   日日新 · 生图回填 v0.1.8
    面板 → Node(https) → 日日新 API → 本地 PNG → PS(JSX) 智能对象回填
    ============================================================ */
 (function () {
@@ -52,7 +52,8 @@
     busy: false,
     tmp: '',
     doc: null,
-    proxy: ''
+    proxy: '',
+    layerOnly: true
   };
   var statusBase = '';
   var statusKind = '';
@@ -149,6 +150,11 @@
   function fillRect() {
     if (!state.doc) return null;
     if (state.doc.sel && state.doc.sel.w > 0 && state.doc.sel.h > 0) return state.doc.sel;
+    if (state.layerOnly) {
+      var lb = state.doc.layerBox;
+      if (lb && lb.w > 0 && lb.h > 0) return lb;
+      return { x: 0, y: 0, w: 0, h: 0 };
+    }
     return { x: 0, y: 0, w: state.doc.w, h: state.doc.h };
   }
 
@@ -156,7 +162,8 @@
     var f = fillRect();
     var el = $('fillInfo');
     if (!f) { el.textContent = '未就绪'; return; }
-    el.textContent = f.w + '×' + f.h + (state.doc && state.doc.sel ? '（选区）' : '（整幅）');
+    var tag = state.doc && state.doc.sel ? '（选区）' : (state.layerOnly ? '（当前层）' : '（整幅）');
+    el.textContent = f.w + '×' + f.h + tag;
   }
 
   async function refreshInfo() {
@@ -185,11 +192,16 @@
         setStatus('当前没有选区：用选框工具拉一个，或点「取整幅」', 'bad');
         return;
       }
-      setStatus('正在导出参考图…');
+      if (state.layerOnly && !state.doc.layerBox) {
+        setStatus('当前图层是空的，选一个有内容的图层再取图', 'bad');
+        return;
+      }
+      setStatus(state.layerOnly ? '正在导出当前图层（不拍其他层）…' : '正在导出参考图…');
       if (!state.tmp) state.tmp = String(await hostEval('tempDir()', 6000));
       var out = pathMod.join(state.tmp, 'ref_' + Date.now() + '.png');
       var raw = await hostEval(
-        'exportRef(' + JSON.stringify(mode) + ',' + JSON.stringify(out) + ',2048)',
+        'exportRef(' + JSON.stringify(mode) + ',' + JSON.stringify(out) + ',2048,' +
+          (state.layerOnly ? 'true' : 'false') + ')',
         30000
       );
       var r = parse(raw);
@@ -203,7 +215,7 @@
       var img = document.createElement('img');
       img.src = 'file:///' + String(r.path).replace(/\\/g, '/').replace(/^\//, '');
       $('refThumb').appendChild(img);
-      setStatus('参考图已就绪：' + r.w + '×' + r.h, 'ok');
+      setStatus('参考图已就绪' + (r.layerOnly ? '（仅当前图层）' : '') + '：' + r.w + '×' + r.h, 'ok');
     } finally {
       state.busy = false;
     }
@@ -216,11 +228,24 @@
   }
 
   // ---------- 尺寸 ----------
+  function gcd(a, b) { while (b) { var t = a % b; a = b; b = t; } return a; }
+
   function pxSize() {
     // 跟选区：按回填区实际像素出图，避免「2K 出图 → 缩小一半」带来的二次锐化
     if (state.sizeMode === 'fit') {
       var f = fillRect();
-      if (!f) return null;
+      if (!f || f.w < 1 || f.h < 1) return null;
+      // 优先选一个与回填区**完全同比例**的合法尺寸（宽高都为 32 倍数）。
+      // 例：944×1680 → 1888×3360，回填时正好按 0.5 倍缩回，不会因比例不同而
+      // 被服务端裁/拉伸、把画面内容挪几个像素。没有同比例尺寸才退回凑 32。
+      var kw = 32 / gcd(f.w, 32);
+      var kh = 32 / gcd(f.h, 32);
+      var k = kw / gcd(kw, kh) * kh;
+      var ew = k * f.w, eh = k * f.h;
+      if (ew >= 512 && eh >= 512 && ew <= 4096 && eh <= 4096 &&
+          Math.max(ew, eh) / Math.min(ew, eh) <= 3.0001) {
+        return ew + 'x' + eh;
+      }
       var fw = Math.round(f.w / 32) * 32;
       var fh = Math.round(f.h / 32) * 32;
       fw = Math.max(512, Math.min(4096, fw));
@@ -258,7 +283,7 @@
       var c = document.createElement('span');
       c.className = 'chip' + (m.k === state.sizeMode ? ' on' : '');
       c.textContent = m.l;
-      c.title = m.k === 'fit' ? '按回填区像素出图，不做缩放' : ('长边 ' + m.k);
+      c.title = m.k === 'fit' ? '优先用与回填区完全同比例的合法尺寸，再精确缩回' : ('长边 ' + m.k);
       c.onclick = function () {
         state.sizeMode = m.k;
         if (m.k !== 'fit') state.sizeClass = m.k;
@@ -699,6 +724,11 @@
     var prompt = String($('prompt').value || '').trim();
     if (!prompt) { setStatus('提示词是空的', 'bad'); return; }
     if (!(await refreshInfo())) { setStatus('没有打开的文档', 'bad'); return; }
+    if (state.layerOnly && state.ref && state.ref.layerOnly && state.ref.layerId &&
+        state.doc.layerId !== state.ref.layerId) {
+      setStatus('当前选中的图层和参考图不是同一层，请重新点「取整幅／取选区」', 'bad');
+      return;
+    }
 
     state.busy = true;
     var btn = $('run');
@@ -707,6 +737,12 @@
     var tick = null;
     try {
       if (!state.tmp) state.tmp = String(await hostEval('tempDir()', 6000));
+      // 开始就固定回填区：等图期间 PS 里换选区/换活动层都不会让回填错位
+      var fill = fillRect();
+      if (!fill || !(fill.w > 0 && fill.h > 0)) {
+        throw new Error('当前图层是空的，或没有可回填的区域');
+      }
+      var aboveId = (state.layerOnly && state.ref && state.ref.layerOnly && state.ref.layerId) ? state.ref.layerId : 0;
       var built = buildBody(prompt);
       var endpoint = built.hasRef ? 'edits' : 'generations';
       setStatus((built.hasRef ? '正在按参考图改图' : '正在文生图') + '（' + (built.body.size) + '）…');
@@ -736,7 +772,6 @@
       fs.writeFileSync(file, buf);
       setStatus('已出图，正在回填 Photoshop…');
 
-      var fill = fillRect();
       var feather = parseInt($('feather').value, 10);
       if (!isFinite(feather) || feather < 0) feather = 0;
       if (feather > 80) feather = 80;
@@ -749,7 +784,7 @@
         'placeImage(' + JSON.stringify(file) + ',' +
         fill.x + ',' + fill.y + ',' + fill.w + ',' + fill.h + ',' +
         (state.stretch ? 'true' : 'false') + ',' + feather + ',' +
-        (state.matchTex ? 'true' : 'false') + ')',
+        (state.matchTex ? 'true' : 'false') + ',' + aboveId + ')',
         60000
       );
       var r = parse(raw);
@@ -849,7 +884,7 @@
     state.tmp = td;
 
     await refreshInfo();
-    setStatus('就绪 · 有选区就回填到选区，没有就整幅');
+    setStatus('就绪 · 只取当前图层（勾选），有选区按选区');
 
     $('run').onclick = run;
     $('saveKey').onclick = saveKey;
@@ -864,6 +899,12 @@
     $('refSel').onclick = function () { grabRef('selection'); };
     $('refDoc').onclick = function () { grabRef('document'); };
     $('refClear').onclick = clearRef;
+    $('layerOnly').onchange = function () {
+      state.layerOnly = $('layerOnly').checked;
+      if (state.ref) clearRef();
+      refreshInfo();
+      setStatus('取图范围已切换，请重新取参考图');
+    };
     $('stretch').onchange = function () { state.stretch = $('stretch').checked; };
     $('wm').onchange = function () { state.watermark = $('wm').checked; };
     $('enhance').onchange = function () { state.enhance = $('enhance').checked; };

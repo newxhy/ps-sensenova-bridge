@@ -62,6 +62,55 @@ function _bd(layer) {
     } catch (e) { return null; }
 }
 
+// 按 id 找图层在文档中的索引路径（复制文档后目录结构一样，按路径能找回同一层）
+function _findLayerPath(container, id) {
+    for (var i = 0; i < container.layers.length; i++) {
+        var L = container.layers[i];
+        if (L.id === id) return [i];
+        if (L.typename === 'LayerSet') {
+            var sub = _findLayerPath(L, id);
+            if (sub) return [i].concat(sub);
+        }
+    }
+    return null;
+}
+
+function _layerAtPath(container, path) {
+    var cur = container;
+    for (var i = 0; i < path.length; i++) {
+        if (!cur.layers || path[i] >= cur.layers.length) return null;
+        cur = cur.layers[path[i]];
+    }
+    return cur;
+}
+
+// 只保留 path 这一支可见：祖先组可见、同级兄弟隐藏；目标若是组则保留组内原可见性
+function _showOnlyLayerPath(container, path, depth) {
+    for (var i = 0; i < container.layers.length; i++) {
+        var L = container.layers[i];
+        if (i === path[depth]) {
+            L.visible = true;
+            if (depth + 1 < path.length && L.typename === 'LayerSet') {
+                _showOnlyLayerPath(L, path, depth + 1);
+            }
+        } else {
+            L.visible = false;
+        }
+    }
+}
+
+function _findLayerById(container, id) {
+    for (var i = 0; i < container.layers.length; i++) {
+        var L = container.layers[i];
+        if (L.id === id) return L;
+        if (L.typename === 'LayerSet') {
+            var hit = _findLayerById(L, id);
+            if (hit) return hit;
+        }
+    }
+    return null;
+}
+
 // 活动层若是隐藏层，PS 在删层/合并时会把 visible 改回 true；先切到可见层
 function _pickVisibleActive(d) {
     var ls = d.layers;
@@ -91,13 +140,28 @@ function getInfo() {
             var r = _selRect(d);
             if (r.w > 0 && r.h > 0) sel = r;
         }
+        var al = d.activeLayer;
+        var ab = _bd(al);
+        var box = null;
+        if (ab) {
+            var bx0 = Math.max(0, Math.round(ab[0]));
+            var by0 = Math.max(0, Math.round(ab[1]));
+            var bx1 = Math.min(s.w, Math.round(ab[2]));
+            var by1 = Math.min(s.h, Math.round(ab[3]));
+            if (bx1 > bx0 && by1 > by0) box = { x: bx0, y: by0, w: bx1 - bx0, h: by1 - by0 };
+        }
         return _json({
             doc: true,
             name: String(d.name),
             w: s.w,
             h: s.h,
             sel: sel,
-            mode: String(d.mode)
+            mode: String(d.mode),
+            layerId: al.id,
+            layerName: String(al.name),
+            layerKind: String(al.typename),
+            layerVisible: al.visible,
+            layerBox: box
         });
     });
 }
@@ -105,16 +169,38 @@ function getInfo() {
 // ---------- 参考图导出 ----------
 // mode: 'selection' | 'document'
 // maxSide: 长边上限（0 = 原尺寸）。传 2048 可显著减小上传体积，出图 4K 也不受影响
-function exportRef(mode, outPath, maxSide) {
+// layerOnly=true：只导出当前图层（当前层是组就导出该组），不拍“可见合成截图”。
+// 没有选区时裁到当前图层的实际边界；有选区时只裁这个选区的当前层像素。
+function exportRef(mode, outPath, maxSide, layerOnly) {
     return _wrap(function () {
         if (app.documents.length === 0) return 'NO_DOC';
         var src = app.activeDocument;
         var rect = null;
+        var path = null;
+        var srcLayerId = 0;
 
         if (mode === 'selection') {
             if (!_hasSel(src)) return 'NO_SEL';
             rect = _selRect(src);
             if (!(rect.w > 1 && rect.h > 1)) return 'NO_SEL';
+        }
+
+        if (layerOnly) {
+            var al = src.activeLayer;
+            srcLayerId = al.id;
+            path = _findLayerPath(src, srcLayerId);
+            if (!path) return 'ERR:找不到当前图层';
+            if (!rect) {
+                var ab = _bd(al);
+                if (!ab) return 'ERR:当前图层没有像素边界';
+                var dsz = _docSize(src);
+                var lx = Math.max(0, Math.round(ab[0]));
+                var ly = Math.max(0, Math.round(ab[1]));
+                var rx = Math.min(dsz.w, Math.round(ab[2]));
+                var ry = Math.min(dsz.h, Math.round(ab[3]));
+                if (rx - lx < 1 || ry - ly < 1) return 'ERR:当前图层是空的';
+                rect = { x: lx, y: ly, w: rx - lx, h: ry - ly };
+            }
         }
 
         var dup = src.duplicate();
@@ -123,6 +209,9 @@ function exportRef(mode, outPath, maxSide) {
             try { dup.selection.deselect(); } catch (eD) { }
             if (rect) dup.crop([rect.x, rect.y, rect.x + rect.w, rect.y + rect.h]);
             if (dup.mode !== DocumentMode.RGB) dup.changeMode(ChangeMode.RGB);
+
+            // 只在副本里隐藏兄弟图层；原文档的可见性完全不动
+            if (layerOnly && path) _showOnlyLayerPath(dup, path, 0);
 
             // 合并可见：保留透明通道，比拼合更适合做参考图
             var hasVisible = false;
@@ -162,7 +251,9 @@ function exportRef(mode, outPath, maxSide) {
                 x: rect ? rect.x : 0,
                 y: rect ? rect.y : 0,
                 rw: rect ? rect.w : out.w,
-                rh: rect ? rect.h : out.h
+                rh: rect ? rect.h : out.h,
+                layerId: srcLayerId,
+                layerOnly: !!layerOnly
             });
         } catch (e) {
             try { dup.close(SaveOptions.DONOTSAVECHANGES); } catch (e6) { }
@@ -186,7 +277,7 @@ function _maskFromSelection() {
     executeAction(charIDToTypeID('Mk  '), d, DialogModes.NO);
 }
 
-function placeImage(path, x, y, w, h, stretch, feather, matchTexture) {
+function placeImage(path, x, y, w, h, stretch, feather, matchTexture, aboveLayerId) {
     return _wrap(function () {
         if (app.documents.length === 0) return 'NO_DOC';
         var target = app.activeDocument;
@@ -282,9 +373,21 @@ function placeImage(path, x, y, w, h, stretch, feather, matchTexture) {
             try { target.selection.deselect(); } catch (eD) { }
         }
 
+        // 图层回填：留在源图层所在组里、紧贴源图层上方；只动这一层，不覆盖上面的文字/瓶等层
+        var resultName = String(so.name);
+        if (aboveLayerId) {
+            try {
+                var anchorLayer = _findLayerById(target, aboveLayerId);
+                if (anchorLayer) {
+                    so.move(anchorLayer, ElementPlacement.PLACEBEFORE);
+                    try { target.activeLayer = so; } catch (eA) { }
+                }
+            } catch (eMove) { }
+        }
+
         return _json({
             ok: true,
-            layer: String(so.name),
+            layer: resultName,
             w: Math.round(nw),
             h: Math.round(nh),
             masked: masked,

@@ -176,13 +176,13 @@ function exportRef(mode, outPath, maxSide) {
 // feather > 0 时，按边缘内缩并羽化建蒙版，消除与底图之间的矩形接缝
 function _maskFromSelection() {
     var d = new ActionDescriptor();
+    // 标准「从选区建立图层蒙版」描述符：
+    // Nw=Chnl + At→当前图层的蒙版通道 + Usng=UsrM/RvlS(显示选区)
+    d.putClass(charIDToTypeID('Nw  '), charIDToTypeID('Chnl'));
     var r = new ActionReference();
-    r.putClass(charIDToTypeID('Chnl'));
+    r.putEnumerated(charIDToTypeID('Chnl'), charIDToTypeID('Chnl'), charIDToTypeID('Msk '));
     d.putReference(charIDToTypeID('At  '), r);
-    var r2 = new ActionReference();
-    r2.putEnumerated(charIDToTypeID('Chnl'), charIDToTypeID('Chnl'), charIDToTypeID('Msk '));
-    d.putReference(charIDToTypeID('Usng'), r2);
-    d.putEnumerated(charIDToTypeID('Wht '), charIDToTypeID('BlnM'), charIDToTypeID('RvlS'));
+    d.putEnumerated(charIDToTypeID('Usng'), charIDToTypeID('UsrM'), charIDToTypeID('RvlS'));
     executeAction(charIDToTypeID('Mk  '), d, DialogModes.NO);
 }
 
@@ -256,6 +256,7 @@ function placeImage(path, x, y, w, h, stretch, feather, matchTexture) {
         // 边缘羽化：选区从边缘内缩 feather 像素再羽化，建蒙版，接缝就化了
         var fpx = (typeof feather === 'number' && feather > 0) ? feather : 0;
         var masked = false;
+        var maskError = '';
         if (fpx > 0) {
             try {
                 var fb = _bd(so) || nb;
@@ -265,14 +266,19 @@ function placeImage(path, x, y, w, h, stretch, feather, matchTexture) {
                 if (R - L > 8 && B - T > 8) {
                     var f = Math.min(fpx, Math.floor(Math.min(R - L, B - T) / 6));
                     if (f >= 1) {
-                        target.selection.select([[L, T], [R, T], [R, B], [L, B]]);
-                        target.selection.contract(UnitValue(f, 'px'));
+                        // 直接把选区内缩 f 像素，再羽化。
+                        // PS 2022 对贴着画布边的「整幅选区」做 contract 不缩小
+                        // （bounds 仍是整幅），这样建出来的蒙版全是白的，等于没羽化。
+                        target.selection.select([[L + f, T + f], [R - f, T + f], [R - f, B - f], [L + f, B - f]]);
                         target.selection.feather(UnitValue(f, 'px'));
                         _maskFromSelection();
                         masked = true;
                     }
                 }
-            } catch (eM) { }
+            } catch (eM) {
+                // 不要静默吞掉：面板会把错误显示出来，排查时也看得到
+                maskError = String(eM && eM.message ? eM.message : eM);
+            }
             try { target.selection.deselect(); } catch (eD) { }
         }
 
@@ -282,7 +288,8 @@ function placeImage(path, x, y, w, h, stretch, feather, matchTexture) {
             w: Math.round(nw),
             h: Math.round(nh),
             masked: masked,
-            textured: textured
+            textured: textured,
+            maskError: maskError
         });
     });
 }

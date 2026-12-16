@@ -1,5 +1,5 @@
 /* ============================================================
-   日日新 · 生图回填 v0.1.6
+   日日新 · 生图回填 v0.1.7
    面板 → Node(https) → 日日新 API → 本地 PNG → PS(JSX) 智能对象回填
    ============================================================ */
 (function () {
@@ -15,7 +15,7 @@
   var Buffer = require('buffer').Buffer;
 
   var API_HOST = 'token.sensenova.cn';
-  var MODEL = 'sensenova-u1.5-lite';
+  var MODEL = 'sensenova-u1.6-lite';
   var POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
   var EXT = '';
   var KEY_STORE = 'snb_key';
@@ -54,11 +54,15 @@
     doc: null,
     proxy: ''
   };
+  var statusBase = '';
+  var statusKind = '';
 
   // ---------- 基础 ----------
   function $(id) { return document.getElementById(id); }
 
   function setStatus(msg, kind) {
+    statusBase = msg;
+    statusKind = kind || '';
     var el = $('status');
     el.textContent = msg;
     el.className = 'status' + (kind ? ' ' + kind : '');
@@ -570,11 +574,11 @@
       if (e && e.apiError) throw e;
       if (!apiBlocked(e)) throw e;
       logLine('direct blocked ' + (e.code || e.message));
-      setStatus('面板直连被拦，改走本机代理…');
+      setStatus('直连被拦，走本机代理等待出图…（约 10–60 秒）');
       return apiPostProxy(endpoint, body).catch(function (e2) {
         if (e2 && e2.apiError) throw e2;
         logLine('proxy fail ' + (e2 && e2.message));
-        setStatus('代理不通，改走系统通道…');
+        setStatus('代理不通，改走系统通道等待出图…');
         return apiPostPs(endpoint, body);
       });
     });
@@ -700,6 +704,7 @@
     var btn = $('run');
     btn.disabled = true;
     btn.classList.add('busy');
+    var tick = null;
     try {
       if (!state.tmp) state.tmp = String(await hostEval('tempDir()', 6000));
       var built = buildBody(prompt);
@@ -707,6 +712,11 @@
       setStatus((built.hasRef ? '正在按参考图改图' : '正在文生图') + '（' + (built.body.size) + '）…');
 
       var t0 = Date.now();
+      // 等待模型时每秒显示已等待秒数，别让「改走代理…」看起来像卡住
+      tick = setInterval(function () {
+        if (statusKind) return;
+        $('status').textContent = statusBase + ' · ' + Math.round((Date.now() - t0) / 1000) + 's';
+      }, 1000);
       var res = await apiPost(endpoint, built.body);
       var item = res && res.data && res.data[0];
       if (!item) throw new Error('返回里没有图片');
@@ -724,6 +734,7 @@
 
       var file = pathMod.join(state.tmp, 'shot_' + Date.now() + '.png');
       fs.writeFileSync(file, buf);
+      setStatus('已出图，正在回填 Photoshop…');
 
       var fill = fillRect();
       var feather = parseInt($('feather').value, 10);
@@ -743,14 +754,17 @@
       );
       var r = parse(raw);
       if (!r || !r.ok) throw new Error('回填失败：' + String(raw).slice(0, 120));
+      logLine('mask ' + (r.masked ? 'ok' : (r.maskError ? 'FAIL ' + r.maskError : 'off')));
 
       setStatus('完成 · ' + r.layer + ' · ' + r.w + '×' + r.h +
         (r.masked ? ' · 羽化' : '') + (r.textured ? ' · 质感匹配' : '') +
+        (r.maskError ? ' · 羽化失败：' + String(r.maskError).slice(0, 60) : '') +
         ' · 用时 ' + ((Date.now() - t0) / 1000).toFixed(1) + 's', 'ok');
       trimTemp();
     } catch (e) {
       setStatus('失败：' + e.message, 'bad');
     } finally {
+      if (tick) clearInterval(tick);
       state.busy = false;
       btn.disabled = false;
       btn.classList.remove('busy');
@@ -816,16 +830,14 @@
       return;
     }
 
-    var probe = await hostEval('typeof getInfo', 6000);
-    if (probe !== 'function') {
-      var ext = '';
-      try { ext = String(window.__adobe_cep__.getSystemPath('extension')).replace(/\\/g, '/'); } catch (e) { }
-      if (ext) {
-        EXT = ext;
-        await hostEval('$.evalFile(File(' + JSON.stringify(ext + '/host.jsx') + '))', 20000);
-      }
-      probe = await hostEval('typeof getInfo', 6000);
+    // 每次面板加载都重新 eval host.jsx：插件更新后 ExtendScript 全局可能还留着旧函数
+    var ext = '';
+    try { ext = String(window.__adobe_cep__.getSystemPath('extension')).replace(/\\/g, '/'); } catch (e) { }
+    if (ext) {
+      EXT = ext;
+      await hostEval('$.evalFile(File(' + JSON.stringify(ext + '/host.jsx') + '))', 20000);
     }
+    var probe = await hostEval('typeof getInfo', 6000);
     if (probe !== 'function') {
       setStatus('host.jsx 没加载上：确认插件目录里有这个文件', 'bad');
       setDot('bad');

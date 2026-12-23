@@ -35,14 +35,23 @@
 
 ## 申请 API Key
 
-1. 打开 **<https://platform.sensenova.cn>**，注册账号并完成手机号验证
+> **推荐入口**（小浣熊活动链接，注册有赠送额度）：
+> <https://xiaohuanxiong.com/events/refer?code=6491838e92784d8cb2d332ef06b7a9ce>
+
+1. 打开上面的链接（或 <https://platform.sensenova.cn>），注册并完成手机号验证
 2. 进入 **控制台 → API Keys**，点「创建」，得到一枚 `sk-` 开头的密钥
 3. 复制保存（只显示一次），粘到插件面板第一栏，点「保存 Key」
 4. 点面板里的「测试」验证连通（会消耗 1 次生成额度）
 
 **配额与计费**：以 [商汤平台控制台](https://platform.sensenova.cn) 当前公示为准。**当前商汤公测期免费**：通用积分池 **5 小时窗口可用 120,000 积分**（周额度 1,200,000）；本插件实测做 **10 张图约用 5,000 积分**（会随模型、分辨率、工作流浮动）。早期 U1.5 Lite 公告的「每 5 小时 1500 次请求」已不是现行口径。`watermark=false` 可出无水印图（公测权益，后续可能收费）。详见 [docs/get-api-key.md](docs/get-api-key.md)。
 
-> 仓库里不含任何 API Key。Key 只存在你本机面板的 localStorage 里，请勿提交到任何代码或截图。
+> **仓库里不含任何 API Key**，也不接受把 Key 提交到 issue、截图或代码里。Key 只存在你本机面板的 localStorage 里。
+
+### 或者：本地部署模型
+
+不想走云端，可以本地部署 **SenseNova U1.6 Lite**：<https://github.com/OpenSenseNova/SenseNova-U1>
+
+> 当前面板固定连 `https://token.sensenova.cn`（见 `panel.js` 的 `API_HOST` 与 `api.ps1` 里的域名）。本地部署后要改这两处指向你的服务地址，才能接上。
 
 ## 安装
 
@@ -139,7 +148,7 @@
 - **Key 明文存储**：面板的 localStorage 在本机 `%APPDATA%` 下，不加密。公用电脑不要保存
 - **CEP 侧载开关**：`PlayerDebugMode=1` 是全局的，开启期间任何未签名 CEP 扩展都能装进 PS。不用时建议改回 `0`
 - **网络范围**：插件只连 `token.sensenova.cn`，没有任何其他外联
-- **仓库不含密钥**：提交前已扫描，无 `sk-` 字符串
+- **仓库不含密钥**：提交前已扫描（含全部历史提交），无 `sk-` 字符串；也不接受把 Key 贴进 issue 或截图
 
 ## 常见问题
 

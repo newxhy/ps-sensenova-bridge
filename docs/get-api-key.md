@@ -8,6 +8,9 @@
 
 打开 <https://platform.sensenova.cn>，用手机号注册并完成验证。
 
+> 推荐入口（小浣熊活动链接，注册有赠送额度）：
+> <https://xiaohuanxiong.com/events/refer?code=6491838e92784d8cb2d332ef06b7a9ce>
+
 ### 2. 实名 / 开通
 
 按控制台提示完成必要的信息填写（个人开发者即可）。如果页面上有「Token Plan」或「公测申请」入口，按提示领取免费配额。
@@ -26,6 +29,11 @@
 
 - 测试成功会显示「Key 可用，接口正常」（消耗 1 次生成额度）
 - 失败会显示具体 HTTP 码：401 = Key 无效；429 = 限流或额度用完
+
+## 不想用云端？
+
+可以本地部署 **SenseNova U1.6 Lite**：<https://github.com/OpenSenseNova/SenseNova-U1>。
+当前面板固定连 `https://token.sensenova.cn`，本地部署需要改 `panel.js` 的 `API_HOST` 与 `api.ps1` 里的域名。
 
 ## 费用与配额
 

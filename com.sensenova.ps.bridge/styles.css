@@ -36,8 +36,9 @@ body{
   display:flex;
   flex-direction:column;
   gap:7px;
+  flex:none;            /* 内容变高时整页滚动，不把宫格压扁 */
 }
-.row{display:flex;align-items:center;gap:6px}
+.row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .label{color:var(--dim)}
 .spacer{flex:1}
 .hint{color:#7d7d7d;font-size:11px}
@@ -102,7 +103,7 @@ button.busy{background:#8a2f2a;border-color:#a33}
 .chip:hover{color:var(--text)}
 .chip.on{background:#2f4f8f;border-color:#4a7ad4;color:#fff}
 
-.chk{display:inline-flex;align-items:center;gap:4px;color:var(--dim);cursor:pointer}
+.chk{display:inline-flex;align-items:center;gap:4px;color:var(--dim);cursor:pointer;white-space:nowrap}
 .chk input{accent-color:var(--accent)}
 
 .thumb{
@@ -131,3 +132,115 @@ button.busy{background:#8a2f2a;border-color:#a33}
 }
 .status.ok{color:#7ee08a}
 .status.bad{color:#ff8d85}
+
+/* ---------- 风格样式库 ---------- */
+button.tiny{padding:2px 7px;font-size:11px}
+input.search{
+  width:100%;
+  background:#1a1a1a;
+  border:1px solid var(--line);
+  border-radius:4px;
+  color:var(--text);
+  font:12px "Microsoft YaHei","PingFang SC",sans-serif;
+  padding:5px 8px;
+  outline:none;
+}
+input.search:focus{border-color:var(--accent)}
+.s-body{display:flex;flex-direction:column;gap:7px;flex:none}
+.s-body.hide{display:none}
+.s-grid{
+  flex:none;
+  display:flex;
+  flex-wrap:wrap;
+  gap:6px;
+  max-height:268px;
+  overflow-y:auto;
+  padding:1px;
+}
+.s-card{
+  width:calc((100% - 6px) / 2);
+  background:#2c2c2c;
+  border:1px solid #454545;
+  border-radius:5px;
+  overflow:hidden;
+  cursor:pointer;
+  display:flex;
+  flex-direction:column;
+}
+.s-card:hover{border-color:#5e5e5e}
+.s-card.on{border-color:#4a7ad4;box-shadow:inset 0 0 0 1px #4a7ad4}
+/* 固定高度而不是 padding-top 百分比：宫格行高按内容算时，百分比内边距会被当成 0，卡片会被压扁 */
+.s-thumb{position:relative;height:96px;flex:none;background:#1a1a1a}
+.s-thumb img{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:cover;display:block}
+.s-ratio{
+  position:absolute;right:3px;bottom:3px;
+  background:rgba(0,0,0,.62);color:#dcdcdc;
+  font-size:10px;line-height:1.5;padding:0 4px;border-radius:3px;
+}
+.s-multi{
+  position:absolute;left:3px;top:3px;
+  background:#8a5a1e;color:#fff;
+  font-size:10px;line-height:1.5;padding:0 4px;border-radius:3px;
+}
+.s-name{
+  padding:3px 5px;font-size:11px;color:var(--text);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.s-empty{color:#707070;font-size:11px;text-align:center;padding:6px}
+.s-detail{display:flex;flex-direction:column;gap:6px;border-top:1px dashed #3d3d3d;padding-top:7px}
+.s-hero{display:flex;gap:7px;align-items:flex-start}
+.s-hero img{width:100px;height:74px;object-fit:cover;border-radius:4px;border:1px solid #3d3d3d;flex:none}
+.s-hero-meta{display:flex;flex-direction:column;gap:2px;min-width:0}
+.s-hero-meta b{font-size:12px}
+.s-desc{margin:0;color:#c2c2c2;font-size:11px;line-height:1.55;user-select:text}
+.s-desc.en{color:#8f8f8f}
+.s-warn{margin:0;color:#e8b25a;font-size:11px;line-height:1.5}
+#styleTag{
+  color:#8fb3ff;font-size:11px;cursor:pointer;
+  max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+#styleTag:hover{color:#b9cdff}
+
+/* hidden 属性要能压住作者样式里的 display:flex（否则详情块收起后仍占位） */
+[hidden]{display:none !important}
+.row.wide{gap:8px 14px}
+
+/* 缺预览图的风格：斜纹占位，不留破图 */
+.s-thumb .s-noimg{
+  position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+  color:#7a7a7a;font-size:10px;letter-spacing:1px;
+  background:repeating-linear-gradient(45deg,#242424,#242424 6px,#2b2b2b 6px,#2b2b2b 12px);
+}
+
+/* 多参考图：主图 + 辅助图，带序号 */
+.thumb.refs{justify-content:flex-start;align-items:flex-start;gap:6px}
+.ref-item{position:relative;width:62px;height:47px;border-radius:4px;overflow:hidden;border:1px solid #3d3d3d;flex:none}
+.ref-item.main{border-color:#4a7ad4}
+.ref-item img{width:100%;height:100%;object-fit:cover;display:block;max-width:none;max-height:none}
+.ref-no{position:absolute;left:2px;top:1px;background:rgba(0,0,0,.66);color:#e8e8e8;font-size:10px;line-height:1.4;padding:0 4px;border-radius:3px}
+.ref-x{position:absolute;right:0;top:0;padding:0 4px;font-size:10px;line-height:1.5;border:0;border-radius:0;background:rgba(0,0,0,.6);color:#ddd}
+.ref-x:hover{background:#8a2f2a;color:#fff}
+
+/* 多图顺序提示 */
+.ref-hint{line-height:1.55;padding-left:6px;border-left:2px solid #3a4a63}
+
+/* 提示词原文对照 */
+.prompt-origin{
+  background:#1a1a1a;border:1px dashed #3d3d3d;border-radius:4px;
+  color:#8f8f8f;font-size:11px;line-height:1.55;padding:6px 8px;
+  max-height:120px;overflow:auto;user-select:text;white-space:pre-wrap;
+}
+#originRow .chip{padding:1px 8px}
+#originRestore{color:#8fb3ff}
+#originRestore.off{opacity:.4;cursor:default}
+
+/* 结果原尺寸查看 */
+#viewer{
+  position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.94);
+  overflow:auto;cursor:zoom-out;
+}
+#viewer img{display:block;max-width:none;max-height:none;margin:24px auto}
+#viewer .viewer-hint{
+  position:sticky;left:0;bottom:0;width:100%;padding:4px 8px;
+  color:#9a9a9a;font-size:11px;text-align:center;background:rgba(0,0,0,.6);
+}

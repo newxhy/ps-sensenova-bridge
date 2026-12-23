@@ -11,7 +11,7 @@
   <header class="hdr">
     <span class="brand">日日新<b>生图回填</b></span>
     <span class="dot" id="dot"></span>
-    <span class="ver">v0.2.2</span>
+    <span class="ver">v0.13.1</span>
   </header>
 
   <section class="block">
@@ -40,22 +40,88 @@
       <button id="refClear" class="ghost">清除</button>
     </div>
     <div class="row">
+      <button id="refAdd" class="grow" title="从磁盘选择图片（可多选），用于融图/多图参考；按加入顺序送给模型">＋ 导入图片</button>
+      <button id="refAddSel" class="ghost" title="把当前选区/图层再加一张（同一文档里的另一层）">从选区加</button>
+    </div>
+    <div class="row">
       <label class="chk" title="只导出当前选中的图层（或图层组）的像素，结果也只改它并插在它上方；其他图层不用隐藏。取消勾选则旧版做法：把可见图层拍成合成图。"><input type="checkbox" id="layerOnly" checked />仅当前图层（不拍可见合成）</label>
     </div>
     <div class="row">
       <label class="chk" title="生成图和参考图做小块配准（抗整图缩放/平移），回填前自动对回原位置；没把握就不动。"><input type="checkbox" id="autoAlign" checked />自动对齐生成图（防接缝）</label>
     </div>
     <div class="thumb" id="refThumb"><span>有参考图时走 /images/edits，没有则走 /images/generations</span></div>
+    <div class="hint ref-hint" id="refHint" hidden>第 1 张 = 底图（回填基准），其余 = 素材；提示词里用「第一张／第二张」指代，写清楚各取什么</div>
+  </section>
+
+  <section class="block">
+    <div class="row">
+      <span class="label">风格样式库</span>
+      <span class="spacer"></span>
+      <span class="hint" id="styleCount">—</span>
+      <button id="styleToggle" class="ghost tiny">展开</button>
+    </div>
+    <div class="s-body hide" id="styleBody">
+      <input id="styleSearch" class="search" type="text" spellcheck="false" placeholder="搜索风格：白底 / 奶油 / 手账 / 油画" />
+      <div class="chips" id="styleKinds"></div>
+      <div class="s-grid" id="styleGrid"></div>
+      <div class="s-empty" id="styleEmpty" hidden>没有匹配的风格</div>
+      <div class="s-detail" id="styleDetail" hidden>
+        <div class="s-hero">
+          <img id="sdPrev" alt="" />
+          <div class="s-hero-meta">
+            <b id="sdName"></b>
+            <span class="hint" id="sdNameEn"></span>
+            <span class="hint" id="sdMeta"></span>
+          </div>
+        </div>
+        <p class="s-desc" id="sdDesc"></p>
+        <p class="s-desc en" id="sdDescEn" hidden></p>
+        <div class="chips" id="sdTexts"></div>
+        <p class="s-warn" id="sdWarn" hidden></p>
+        <div class="row">
+          <button id="sdFill" class="grow">填入提示词</button>
+          <button id="sdFillEn" class="ghost">EN 提示词</button>
+        </div>
+        <div class="row">
+          <button id="sdUndo" class="ghost grow" disabled>撤销填入</button>
+          <button id="sdClear" class="ghost grow">取消选择</button>
+        </div>
+      </div>
+    </div>
   </section>
 
   <section class="block">
     <div class="row">
       <span class="label">提示词</span>
+      <span class="hint" id="styleTag" hidden></span>
       <span class="spacer"></span>
       <span class="hint" id="pLen">0 字</span>
     </div>
     <textarea id="prompt" rows="4" spellcheck="false" placeholder="描述你想要的画面，或要改成什么样…"></textarea>
+    <div class="row">
+      <button id="revPrompt" class="grow" title="用当前参考图（没有就自动导出选区/当前层）调日日新视觉模型，写出一段中文提示词">反推提示词</button>
+      <button id="expandPrompt" class="grow" title="把框里的一句话需求扩写成完整提示词（约 3–10 秒）">AI 扩写</button>
+      <button id="revUndo" class="ghost" hidden title="恢复为上一次操作前的提示词">撤销</button>
+    </div>
+    <div class="row" id="originRow" hidden>
+      <span class="hint">原文</span>
+      <span class="spacer"></span>
+      <span class="chip" id="originToggle">对照</span>
+      <span class="chip" id="originRestore">恢复原文</span>
+    </div>
+    <div class="prompt-origin" id="originBox" hidden></div>
     <div class="chips" id="presets"></div>
+  </section>
+
+  <section class="block" id="copyBlock" hidden>
+    <div class="row">
+      <span class="label">海报文案</span>
+      <span class="spacer"></span>
+      <span class="hint">改这里自动替换提示词里的 [占位符]</span>
+    </div>
+    <input id="copyMain" class="search" type="text" spellcheck="false" placeholder="主标题，例如：秦岭丰收季" />
+    <input id="copySub" class="search" type="text" spellcheck="false" placeholder="副标题，例如：源自上古泰国 · 商五马古方" />
+    <input id="copySell" class="search" type="text" spellcheck="false" placeholder="卖点，用、分隔，例如：只取23-29岁果树、历经996道工序" />
   </section>
 
   <section class="block">
@@ -70,10 +136,10 @@
       <span class="spacer"></span>
       <span class="chips inline" id="sizes"></span>
     </div>
-    <div class="row">
+    <div class="row wide">
       <label class="chk"><input type="checkbox" id="stretch" checked />拉伸铺满</label>
       <label class="chk"><input type="checkbox" id="wm" />加水印</label>
-      <label class="chk" title="关掉后按你的原话生成，不让平台自动扩写「高清、电影感」这类词"><input type="checkbox" id="enhance" />提示词增强</label>
+      <label class="chk" title="生成前先用对话模型把短提示词扩写成完整描述（约 3–10 秒）；超过 300 字的提示词会跳过"><input type="checkbox" id="aiExpand" />生成前 AI 扩写</label>
       <label class="chk" title="给回填层加 0.5px 柔化 + 1.5% 颗粒，贴近实拍质感；落成智能滤镜，可随时关"><input type="checkbox" id="matchTex" checked />质感匹配</label>
     </div>
   </section>
@@ -89,11 +155,35 @@
       <input id="feather" class="num" type="number" min="0" max="80" step="2" value="0" />
       <span class="hint">px · 0 = 硬边</span>
     </div>
+    <div class="row">
+      <label class="chk" title="出图后让视觉模型检查画面文字，发现错字/糊字就带修正意见重新生成一次（多消耗 1 次出图）"><input type="checkbox" id="selfFix" />生成后自检修正</label>
+    </div>
     <button id="run" class="primary big">生成并回填</button>
+    <button id="fixRedraw" class="ghost" disabled title="拿上一版成图当底稿：视觉模型对照原提示词挑文字错误 → 带纠错指令调 /images/edits 重绘 → 新建图层供对比">海报纠错重绘（对上一版）</button>
+    <div class="row">
+      <button id="runCancel" class="ghost grow" disabled title="中断本次请求，不执行回填">取消</button>
+      <button id="runView" class="ghost grow" disabled title="按 1:1 原尺寸查看本次生成的图">查看原尺寸</button>
+      <button id="runExport" class="ghost grow" disabled title="把本次生成的图另存为 PNG">导出</button>
+    </div>
+  </section>
+
+  <section class="block">
+    <div class="row">
+      <span class="label">图像到图层</span>
+      <span class="spacer"></span>
+      <span class="hint" id="splitState">—</span>
+    </div>
+    <button id="splitLayers" class="grow" title="用视觉模型识别画面元素，按元素切层、命名、按层级归组（矩形切块，遮挡边缘需手动修）">拆成可编辑图层</button>
+    <div class="hint">识别主体/文字/背景 → 按连通域拆成透明图层；背景杂、主体粘连时需手动修蒙版</div>
   </section>
 
   <footer class="status" id="status">正在连接 Photoshop…</footer>
 </div>
+<div id="viewer" hidden>
+  <img id="viewerImg" alt="生成结果原尺寸" />
+  <div class="viewer-hint">1:1 原尺寸 · 点击任意处关闭</div>
+</div>
+<script src="./styles/catalog-styles.js"></script>
 <script src="./panel.js"></script>
 </body>
 </html>

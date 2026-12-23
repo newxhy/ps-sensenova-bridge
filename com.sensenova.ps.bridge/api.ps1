@@ -1,5 +1,6 @@
 ﻿param(
     [string]$Endpoint,
+    [string]$Path,
     [string]$BodyFile,
     [string]$OutFile,
     [string]$Url
@@ -30,8 +31,8 @@ function Fail($code, $text) {
 
 # 参数校验：不要等 Invoke-WebRequest / WriteAllText 才抛出难懂的底层异常
 if ([string]::IsNullOrWhiteSpace($Url)) {
-    if ([string]::IsNullOrWhiteSpace($Endpoint) -or [string]::IsNullOrWhiteSpace($BodyFile)) {
-        Fail 0 '缺少 -Endpoint 或 -BodyFile'
+    if (([string]::IsNullOrWhiteSpace($Endpoint) -and [string]::IsNullOrWhiteSpace($Path)) -or [string]::IsNullOrWhiteSpace($BodyFile)) {
+        Fail 0 '缺少 -Endpoint/-Path 或 -BodyFile'
     }
     if (-not (Test-Path -LiteralPath $BodyFile)) {
         Fail 0 'BodyFile 不存在'
@@ -53,8 +54,11 @@ if (-not $key) { Fail 0 '缺少 Key' }
 
 $body = [System.IO.File]::ReadAllText($BodyFile, [System.Text.Encoding]::UTF8)
 
+# -Path 是完整路径（如 /v1/chat/completions）；老调用只给 -Endpoint 时仍走图片接口
+$target = if ($Path) { 'https://token.sensenova.cn' + $Path } else { 'https://token.sensenova.cn/v1/images/' + $Endpoint }
+
 try {
-    Invoke-WebRequest -Uri ('https://token.sensenova.cn/v1/images/' + $Endpoint) `
+    Invoke-WebRequest -Uri $target `
         -Method Post `
         -Headers @{ Authorization = ('Bearer ' + $key) } `
         -ContentType 'application/json; charset=utf-8' `

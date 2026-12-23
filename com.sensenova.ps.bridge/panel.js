@@ -1,5 +1,5 @@
 /* ============================================================
-   日日新 · 生图回填 v0.2.2
+   日日新 · 生图回填 v0.13.1
    面板 → Node(https) → 日日新 API → 本地 PNG → PS(JSX) 智能对象回填
    ============================================================ */
 (function () {
@@ -33,19 +33,33 @@
   ];
 
   var PRESETS = [
-    '保持主体完全不变，换成纯白无缝背景，柔光，电商主图',
-    '只新增指定元素，其余像素、背景、光影、颗粒完全不变，不要重绘已有内容',
-    '保持构图与主体，背景换成浅灰渐变，高级质感',
-    '去掉画面里的杂乱元素，保留产品细节，干净通透'
+    { label: '只改文字', text: '只修改画面中的文字：把「<原文字>」改为「<新文字>」，字号、字体、排版位置、光影、材质、背景完全不变，不重绘其他内容。' },
+    { label: '换纯白底', text: '保持产品主体、角度、标签文字完全不变，背景换成纯白无缝底，柔光棚拍，底部保留极浅的接触阴影。' },
+    { label: '换场景打光', text: '保持产品主体、标签文字和比例不变，背景换成<场景描述>，光线改成<光位与色温>，产品光影与新环境自然融合。' },
+    { label: '去杂物补背景', text: '去掉画面里的杂物和多余元素，用周围背景自然补齐，保留产品与文字，构图、光影和色调不变。' },
+    { label: '风格迁移', text: '把这张照片转换成<风格>：保留主体、构图、姿态和画幅比例不变，只改变画风与材质表现。' },
+    { label: '产品入场景', text: '把第一张图里的产品放进当前场景：保持产品外观、标签文字和比例不变，光影与场景透视匹配。' }
   ];
+
+  // 自检修正：视觉模型找文字问题，按官方 critique 格式输出
+  var FIX_SYSTEM = [
+    '你是图像校对员。只看画面里的文字，不评价风格、构图、配色。',
+    '逐条检查：错字、乱码、缺笔、糊成一团、重复字、被裁断的字、和原提示词不一致的文字。',
+    '有问题按这个格式逐条输出，一行一条：',
+    '把<位置>[x0,y0,x1,y1]内的“错误文字”改为“正确文字”',
+    '位置用 0-1000 归一化坐标（相对整图宽高），x0,y0 是左上，x1,y1 是右下。',
+    '完全没问题就只输出两个字：无',
+    '不要解释、不要补充建议、不要输出其他内容。'
+  ].join(String.fromCharCode(10));
 
   var state = {
     key: '',
-    ref: null,          // {path,w,h,x,y,rw,rh}
+    ref: null,          // 主参考图 {path,w,h,x,y,rw,rh}
+    extraRefs: [],      // 辅助参考图，按加入顺序随主图一起送 edits
     ratio: 0,
     sizeClass: '2K',
     sizeMode: 'fit',
-    enhance: false,
+    aiExpand: false,     // 生成前先用对话模型扩写短提示词
     matchTex: true,
     stretch: true,
     watermark: false,
@@ -54,7 +68,17 @@
     doc: null,
     proxy: '',
     layerOnly: true,
-    autoAlign: true
+    autoAlign: true,
+    ratioCustom: null,  // 模板原生画幅 {w,h,label}
+    selfFix: false,     // 生成后自检修正
+    copyTpl: null,      // 海报模板原文（带占位符），文案输入框据此重建
+    lastPrompt: '',     // 本次实际使用的提示词
+    fixCount: 0,        // 纠错重绘次数
+    origin: null,       // 用户最初写的提示词（第一次 AI 改写前快照）
+    lastShot: null,     // 本次生成 {path,w,h,layer}
+    canceled: false,
+    req: null,          // 直连请求，供取消
+    psProc: null        // 系统通道子进程，供取消
   };
   var statusBase = '';
   var statusKind = '';
@@ -63,7 +87,9 @@
   function $(id) { return document.getElementById(id); }
 
   var BUSY_IDS = ['key', 'saveKey', 'testKey', 'clearKey', 'refSel', 'refDoc', 'refClear',
-    'layerOnly', 'autoAlign', 'prompt', 'stretch', 'wm', 'enhance', 'matchTex', 'feather', 'run'];
+    'layerOnly', 'autoAlign', 'prompt', 'stretch', 'wm', 'aiExpand', 'matchTex', 'feather', 'run',
+    'expandPrompt', 'refAdd', 'refAddSel', 'splitLayers', 'selfFix', 'fixRedraw',
+    'styleSearch', 'sdFill', 'sdFillEn', 'sdUndo', 'sdClear', 'revPrompt', 'revUndo'];
   // 长任务期间把全部参数控件锁住：避免等待 20–40 秒时改 Key/图层/对齐/质感，导致请求与回填参数不一致
   function setBusy(b) {
     state.busy = !!b;
@@ -76,6 +102,7 @@
       btn.disabled = !!b;
       btn.classList.toggle('busy', !!b);
     }
+    if (typeof updateResultBtns === 'function') updateResultBtns();
   }
 
   function setStatus(msg, kind) {
@@ -310,10 +337,15 @@
     var f = fillRect();
     var el = $('fillInfo');
     if (!f) { el.textContent = '未就绪'; return; }
-    var tag = state.ref
-      ? (state.ref.mode === 'selection' ? '（选区）' : (state.ref.layerOnly ? '（当前层）' : '（整幅）'))
-      : (state.doc && state.doc.sel ? '（选区）' : (state.layerOnly ? '（当前层）' : '（整幅）'));
+    var tag;
+    if (state.ref && state.ref.mode !== 'file') {
+      tag = state.ref.mode === 'selection' ? '（选区）' : (state.ref.layerOnly ? '（当前层）' : '（整幅）');
+    } else {
+      // 导入的图片只当参考，回填区仍按当前选区/图层
+      tag = (state.doc && state.doc.sel ? '（选区）' : (state.layerOnly ? '（当前层）' : '（整幅）'));
+    }
     el.textContent = f.w + '×' + f.h + tag;
+    renderRatioHint();
   }
 
   async function refreshInfo() {
@@ -332,42 +364,42 @@
   }
 
   // ---------- 参考图 ----------
+  // 只负责把选区/当前层导出成参考图：按钮（grabRef）和「套了风格直接点生成」共用。
+  // 不碰 busy 和状态文案，失败时返回原因，由调用方决定怎么提示。
+  async function exportRefOnly(mode, maxSide) {
+    if (mode === 'selection' && !(state.doc.sel && state.doc.sel.w > 1)) {
+      return { ok: false, msg: '当前没有选区：用选框工具拉一个，或点「取整幅」' };
+    }
+    if (state.layerOnly && !state.doc.layerBox) {
+      return { ok: false, msg: '当前图层是空的，选一个有内容的图层再取图' };
+    }
+    if (!state.tmp) state.tmp = String(await hostEval('tempDir()', 6000));
+    var out = pathMod.join(state.tmp, 'ref_' + Date.now() + '.png');
+    var raw = await hostEval(
+      'exportRef(' + JSON.stringify(mode) + ',' + JSON.stringify(out) + ',' +
+        (maxSide || 2048) + ',' + (state.layerOnly ? 'true' : 'false') + ')',
+      30000
+    );
+    var r = parse(raw);
+    if (!r || !r.ok) return { ok: false, msg: '导出失败：' + (r ? '返回异常' : String(raw).slice(0, 120)) };
+    r.mode = mode;
+    return { ok: true, ref: r };
+  }
+
   async function grabRef(mode) {
     if (state.busy) return;
     setBusy(true);
     try {
-      var okDoc = await refreshInfo();
-      if (!okDoc) { setStatus('先在 Photoshop 里打开一张图', 'bad'); return; }
-      if (mode === 'selection' && !(state.doc.sel && state.doc.sel.w > 1)) {
-        setStatus('当前没有选区：用选框工具拉一个，或点「取整幅」', 'bad');
-        return;
-      }
-      if (state.layerOnly && !state.doc.layerBox) {
-        setStatus('当前图层是空的，选一个有内容的图层再取图', 'bad');
-        return;
-      }
+      if (!(await refreshInfo())) { setStatus('先在 Photoshop 里打开一张图', 'bad'); return; }
       setStatus(state.layerOnly ? '正在导出当前图层（不拍其他层）…' : '正在导出参考图…');
-      if (!state.tmp) state.tmp = String(await hostEval('tempDir()', 6000));
-      var out = pathMod.join(state.tmp, 'ref_' + Date.now() + '.png');
-      var raw = await hostEval(
-        'exportRef(' + JSON.stringify(mode) + ',' + JSON.stringify(out) + ',2048,' +
-          (state.layerOnly ? 'true' : 'false') + ')',
-        30000
-      );
-      var r = parse(raw);
-      if (!r || !r.ok) {
-        setStatus('导出失败：' + (r ? '返回异常' : String(raw).slice(0, 120)), 'bad');
-        return;
-      }
-      r.mode = mode;
-      state.ref = r;
+      var r = await exportRefOnly(mode);
+      if (!r.ok) { setStatus(r.msg, 'bad'); return; }
+      state.ref = r.ref;
+      state.extraRefs = [];
+      renderRefs();
       renderFill();
-      $('refState').textContent = r.w + '×' + r.h;
-      $('refThumb').innerHTML = '';
-      var img = document.createElement('img');
-      img.src = 'file:///' + String(r.path).replace(/\\/g, '/').replace(/^\//, '');
-      $('refThumb').appendChild(img);
-      setStatus('参考图已就绪' + (r.layerOnly ? '（仅当前图层）' : '') + '：' + r.w + '×' + r.h, 'ok');
+      if (style.id) renderStyleDetail();
+      setStatus('参考图已就绪' + (r.ref.layerOnly ? '（仅当前图层）' : '') + '：' + r.ref.w + '×' + r.ref.h, 'ok');
     } finally {
       setBusy(false);
     }
@@ -375,9 +407,166 @@
 
   function clearRef() {
     state.ref = null;
-    $('refState').textContent = '无（走文生图）';
-    $('refThumb').innerHTML = '<span>有参考图时走 /images/edits，没有则走 /images/generations</span>';
+    state.extraRefs = [];
+    renderRefs();
     renderFill();
+    if (style.id) renderStyleDetail();
+  }
+
+  // 参考图条：第 1 张是主图（决定回填区），后面是辅助图（只参与生成，按加入顺序送 edits）
+  function renderRefs() {
+    var box = $('refThumb');
+    var list = state.ref ? [state.ref].concat(state.extraRefs || []) : [];
+    var hint = $('refHint');
+    if (hint) hint.hidden = list.length < 2;   // 只有 1 张时顺序没歧义，不占地方
+    box.innerHTML = '';
+    if (!list.length) {
+      box.className = 'thumb';
+      box.innerHTML = '<span>有参考图时走 /images/edits，没有则走 /images/generations</span>';
+      $('refState').textContent = '无（走文生图）';
+      return;
+    }
+    box.className = 'thumb refs';
+    list.forEach(function (r, i) {
+      var d = document.createElement('div');
+      d.className = 'ref-item' + (i === 0 ? ' main' : '');
+      var img = document.createElement('img');
+      img.src = 'file:///' + String(r.path).replace(/\\/g, '/').replace(/^\//, '');
+      img.alt = '';
+      img.title = '参考图 ' + (i + 1);
+      d.appendChild(img);
+      var no = document.createElement('span');
+      no.className = 'ref-no';
+      no.textContent = String(i + 1);
+      d.appendChild(no);
+      if (i > 0) {
+        var x = document.createElement('button');
+        x.type = 'button';
+        x.className = 'ref-x';
+        x.textContent = '✕';
+        x.title = '移除第 ' + (i + 1) + ' 张';
+        x.onclick = function (e) {
+          if (e && e.stopPropagation) e.stopPropagation();
+          state.extraRefs.splice(i - 1, 1);
+          renderRefs();
+          renderFill();
+          if (style.id) renderStyleDetail();
+          setStatus('已移除第 ' + (i + 1) + ' 张参考图');
+        };
+        d.appendChild(x);
+      }
+      box.appendChild(d);
+    });
+    $('refState').textContent = list.length === 1
+      ? list[0].w + '×' + list[0].h
+      : list.length + ' 张（主图 + ' + (list.length - 1) + '）';
+  }
+
+  // 再加一张：导出当前选区/图层，追加到辅助图；没有主图时充当主图
+  // 打开系统文件对话框选图（CEP），非 CEP 环境退回 input[type=file]
+  function pickImageFiles() {
+    return new Promise(function (resolve) {
+      try {
+        if (window.cep && window.cep.fs && window.cep.fs.showOpenDialog) {
+          var r = window.cep.fs.showOpenDialog(true, false, '选择参考图（可多选）', '',
+            ['png', 'jpg', 'jpeg', 'webp']);
+          resolve(r && r.err === 0 && r.data ? r.data : []);
+          return;
+        }
+      } catch (e) { logLine('pick err ' + e.message); }
+      var inp = document.createElement('input');
+      inp.type = 'file';
+      inp.accept = '.png,.jpg,.jpeg,.webp';
+      inp.multiple = true;
+      inp.onchange = function () {
+        var out = [];
+        var list = inp.files || [];
+        for (var i = 0; i < list.length; i++) if (list[i].path) out.push(list[i].path);
+        resolve(out);
+      };
+      inp.click();
+    });
+  }
+
+  function imageSize(path) {
+    return new Promise(function (resolve) {
+      try {
+        var img = new Image();
+        img.onload = function () {
+          resolve({ w: img.naturalWidth || img.width || 0, h: img.naturalHeight || img.height || 0 });
+        };
+        img.onerror = function () { resolve({ w: 0, h: 0 }); };
+        img.src = 'file:///' + String(path).replace(/\\/g, '/').replace(/^\//, '');
+      } catch (e) { resolve({ w: 0, h: 0 }); }
+    });
+  }
+
+  // 从磁盘导入：融图用的就是这条路径（不碰当前画布）
+  async function addFiles(paths) {
+    if (!paths || !paths.length) return;
+    var added = 0, skipped = 0;
+    for (var i = 0; i < paths.length; i++) {
+      var p = String(paths[i] || '');
+      var ext = (p.split('.').pop() || '').toLowerCase();
+      if (!/^(png|jpg|jpeg|webp)$/.test(ext)) { skipped++; continue; }
+      try {
+        var st = fs.statSync(p);
+        if (!st || st.size < 512) { skipped++; continue; }
+      } catch (e) { skipped++; continue; }
+      var sz = await imageSize(p);
+      var ref = { path: p, w: sz.w, h: sz.h, x: 0, y: 0, rw: 0, rh: 0, mode: 'file', layerOnly: false };
+      if (!state.ref) {
+        state.ref = ref;
+        state.extraRefs = [];
+      } else {
+        state.extraRefs.push(ref);
+      }
+      added++;
+    }
+    renderRefs();
+    renderFill();
+    if (style.id) renderStyleDetail();
+    var n = (state.ref ? 1 : 0) + (state.extraRefs || []).length;
+    if (added) setStatus('已导入 ' + added + ' 张参考图，共 ' + n + ' 张（按加入顺序送模型）', 'ok');
+    else setStatus('没有可用的图片' + (skipped ? '（跳过 ' + skipped + ' 个文件）' : ''), 'bad');
+  }
+
+  async function importRefs() {
+    if (state.busy) return;
+    setBusy(true);
+    try {
+      var paths = await pickImageFiles();
+      if (!paths.length) { setStatus('已取消选择'); return; }
+      setStatus('正在读取 ' + paths.length + ' 张图片…');
+      await addFiles(paths);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function addRef() {
+    if (state.busy) return;
+    setBusy(true);
+    try {
+      if (!(await refreshInfo())) { setStatus('先在 Photoshop 里打开一张图', 'bad'); return; }
+      var mode = (state.doc.sel && state.doc.sel.w > 1) ? 'selection' : 'document';
+      setStatus('正在导出第 ' + ((state.ref ? 1 : 0) + (state.extraRefs || []).length + 1) + ' 张参考图…');
+      var r = await exportRefOnly(mode);
+      if (!r.ok) { setStatus(r.msg, 'bad'); return; }
+      if (!state.ref) {
+        state.ref = r.ref;
+        state.extraRefs = [];
+      } else {
+        state.extraRefs.push(r.ref);
+      }
+      renderRefs();
+      renderFill();
+      if (style.id) renderStyleDetail();
+      var n = (state.ref ? 1 : 0) + (state.extraRefs || []).length;
+      setStatus('已加入第 ' + n + ' 张参考图（' + r.ref.w + '×' + r.ref.h + '，按加入顺序送模型）', 'ok');
+    } finally {
+      setBusy(false);
+    }
   }
 
   // ---------- 尺寸 ----------
@@ -415,7 +604,7 @@
       var fh = Math.max(512, Math.min(4096, Math.round(f.h / 32) * 32));
       return fw + 'x' + fh;
     }
-    var r = RATIOS[state.ratio];
+    var r = state.ratioCustom || RATIOS[state.ratio];
     if (!r || !r.w) return null;
     var long = state.sizeClass === '4K' ? 4096 : 2048;
     var w, h;
@@ -431,14 +620,33 @@
   function renderChips() {
     var box = $('ratios');
     box.innerHTML = '';
-    RATIOS.forEach(function (r, i) {
+    var items = [];
+    RATIOS.forEach(function (r, i) { items.push({ label: r.label, w: r.w, h: r.h, idx: i }); });
+    // 选了风格时，补一个「模板 x:x」快捷（RATIOS 里没有的比例，如 8:5）
+    var st = styleById(style.id);
+    if (st && st.w && st.h) {
+      var exists = false;
+      RATIOS.forEach(function (r) { if (r.w && Math.abs(r.w / r.h - st.w / st.h) < 0.01) exists = true; });
+      if (!exists) items.push({ label: '模板 ' + st.ratio, w: st.w, h: st.h, idx: -1 });
+    }
+    items.forEach(function (it) {
+      var on = it.idx === -1 ? !!state.ratioCustom : (!state.ratioCustom && it.idx === state.ratio);
       var c = document.createElement('span');
-      c.className = 'chip' + (i === state.ratio ? ' on' : '');
-      c.textContent = r.label;
-      c.onclick = function () { if (state.busy) return; state.ratio = i; renderChips(); };
+      c.className = 'chip' + (on ? ' on' : '');
+      c.textContent = it.label;
+      if (it.idx === -1) c.title = '用这个风格模板的原生画幅';
+      c.onclick = function () {
+        if (state.busy) return;
+        if (it.idx === -1) state.ratioCustom = { w: it.w, h: it.h, label: it.label };
+        else { state.ratio = it.idx; state.ratioCustom = null; }
+        // 选了具体比例就不再「跟选区」，否则比例按钮不生效；选「自动」回到跟选区
+        if (!it.w) state.sizeMode = 'fit';
+        else if (state.sizeMode === 'fit') state.sizeMode = '2K';
+        renderChips();
+      };
       box.appendChild(c);
     });
-    $('ratioHint').textContent = RATIOS[state.ratio].label;
+    renderRatioHint();
 
     var sb = $('sizes');
     sb.innerHTML = '';
@@ -457,6 +665,94 @@
     });
   }
 
+  // 比例行右侧显示「当前比例 · 实际出图尺寸」
+  function renderRatioHint() {
+    var sz = pxSize();
+    var lbl = state.ratioCustom
+      ? state.ratioCustom.label
+      : ((RATIOS[state.ratio] || {}).label || '自动');
+    $('ratioHint').textContent = lbl + (sz ? ' · ' + sz.replace('x', '×') : '');
+  }
+
+  // ---------- 提示词原文：第一次 AI 改写前的快照 ----------
+  function captureOrigin(text) {
+    if (state.origin === null && text) state.origin = text;
+    updateOriginUI();
+  }
+
+  function updateOriginUI() {
+    var row = $('originRow');
+    var has = state.origin !== null && state.origin !== '';
+    row.hidden = !has;
+    if (!has) { $('originBox').hidden = true; return; }
+    var same = String($('prompt').value || '') === state.origin;
+    var rs = $('originRestore');
+    rs.classList.toggle('off', same);
+    rs.title = same ? '当前就是原文' : '把提示词恢复成你最初写的那段';
+    $('originBox').textContent = state.origin;
+  }
+
+  function toggleOrigin() {
+    var b = $('originBox');
+    b.hidden = !b.hidden;
+    $('originToggle').classList.toggle('on', !b.hidden);
+  }
+
+  function restoreOrigin() {
+    if (state.origin === null) return;
+    if (String($('prompt').value || '') === state.origin) return;
+    $('prompt').value = state.origin;
+    $('pLen').textContent = state.origin.length + ' 字';
+    fitPrompt();
+    updateOriginUI();
+    setStatus('已恢复为你最初写的提示词', 'ok');
+  }
+
+  // ---------- 结果操作：取消 / 查看原尺寸 / 导出 ----------
+  function updateResultBtns() {
+    var has = !!state.lastShot;
+    $('runCancel').disabled = !state.busy;
+    $('runView').disabled = state.busy || !has;
+    $('runExport').disabled = state.busy || !has;
+    $('fixRedraw').disabled = state.busy || !has || !state.lastPrompt;
+  }
+
+  function cancelRun() {
+    if (!state.busy) return;
+    state.canceled = true;
+    try { if (state.req) state.req.destroy(); } catch (e) { }
+    try { if (state.psProc) state.psProc.kill(); } catch (e2) { }
+    logLine('cancel requested');
+    setStatus('正在取消…');
+  }
+
+  function viewShot() {
+    if (!state.lastShot) return;
+    $('viewerImg').src = 'file:///' + String(state.lastShot.path).replace(/\\/g, '/').replace(/^\//, '');
+    $('viewer').hidden = false;
+    setStatus('查看原尺寸 · ' + state.lastShot.w + '×' + state.lastShot.h);
+  }
+
+  async function exportShot() {
+    if (!state.lastShot) return;
+    var target = null;
+    var name = 'sensenova_' + Date.now() + '.png';
+    try {
+      if (window.cep && window.cep.fs && window.cep.fs.showSaveDialog) {
+        var r = window.cep.fs.showSaveDialog(false, '导出生成图', name, ['png']);
+        if (r && r.err === 0 && r.data) target = r.data;
+      }
+    } catch (e) { logLine('save dialog err ' + e.message); }
+    if (!target) { setStatus('已取消导出'); return; }
+    try {
+      fs.copyFileSync(state.lastShot.path, target);
+      logLine('export ' + target);
+      setStatus('已导出：' + target, 'ok');
+    } catch (e) {
+      setStatus('导出失败：' + e.message, 'bad');
+    }
+  }
+
   // ---------- HTTP ----------
   function apiError(status, body) {
     var msg = '';
@@ -469,13 +765,13 @@
     return 'HTTP ' + status + (msg ? '：' + msg : '');
   }
 
-  function apiPostNode(endpoint, body) {
+  function apiPostNode(path, body) {
     return new Promise(function (resolve, reject) {
       var payload = Buffer.from(JSON.stringify(body), 'utf8');
       var req = https.request({
         hostname: API_HOST,
         port: 443,
-        path: '/v1/images/' + endpoint,
+        path: path,
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -486,6 +782,7 @@
         var chunks = [];
         res.on('data', function (c) { chunks.push(c); });
         res.on('end', function () {
+          state.req = null;
           var text = Buffer.concat(chunks).toString('utf8');
           if (res.statusCode >= 200 && res.statusCode < 300) {
             try { resolve(JSON.parse(text)); }
@@ -501,8 +798,9 @@
           }
         });
       });
+      state.req = req;
       req.setTimeout(240000, function () { req.destroy(new Error('请求超时（240s）')); });
-      req.on('error', function (e) { reject(e); });
+      req.on('error', function (e) { state.req = null; reject(e); });
       req.write(payload);
       req.end();
     });
@@ -516,7 +814,7 @@
   }
 
   // 备用通道：交给 powershell 子进程发请求，Key 只放环境变量，不进命令行
-  function apiPostPs(endpoint, body) {
+  function apiPostPs(path, body) {
     return new Promise(function (resolve, reject) {
       if (!state.tmp) { reject(new Error('临时目录未就绪')); return; }
       var ext = EXT;
@@ -530,7 +828,7 @@
       var of = pathMod.join(state.tmp, 'api_' + tag + '.out');
 
       fs.writeFileSync(bf, JSON.stringify(body), 'utf8');
-      try { logLine('ps post ' + endpoint + ' body=' + fs.statSync(bf).size + 'B'); } catch (e) { }
+      try { logLine('ps post ' + path + ' body=' + fs.statSync(bf).size + 'B'); } catch (e) { }
 
       var env = Object.assign({}, process.env);
       env.SNB_KEY = state.key;
@@ -540,7 +838,7 @@
         p = cp.spawn(POWERSHELL, [
           '-NoProfile', '-ExecutionPolicy', 'Bypass',
           '-File', pathMod.join(ext, 'api.ps1'),
-          '-Endpoint', endpoint,
+          '-Path', path,
           '-BodyFile', bf,
           '-OutFile', of
         ], { windowsHide: true, env: env });
@@ -549,6 +847,7 @@
         reject(new Error('拉不起系统通道：' + eSpawn.message));
         return;
       }
+      state.psProc = p;
 
       var timer = setTimeout(function () {
         try { p.kill(); } catch (e) { }
@@ -563,12 +862,13 @@
 
       p.on('close', function (exitCode) {
         clearTimeout(timer);
+        state.psProc = null;
         try { fs.unlinkSync(bf); } catch (e) { }
 
         var errFile = of + '.err';
         var outSize = -1;
         try { if (fs.existsSync(of)) outSize = fs.statSync(of).size; } catch (e) { }
-        logLine('ps ' + endpoint + ' exit=' + exitCode + ' out=' + outSize);
+        logLine('ps ' + path + ' exit=' + exitCode + ' out=' + outSize);
 
         if (fs.existsSync(errFile)) {
           var raw = '';
@@ -642,7 +942,7 @@
     return parts.length ? Buffer.concat(parts) : buf;
   }
 
-  function proxyPost(host, port, endpoint, body) {
+  function proxyPost(host, port, path, body) {
     return new Promise(function (resolve, reject) {
       var payload = Buffer.from(JSON.stringify(body), 'utf8');
       var req = http.request({
@@ -661,7 +961,7 @@
           return;
         }
         var s = tls.connect({ socket: socket, servername: API_HOST }, function () {
-          var head = 'POST /v1/images/' + endpoint + ' HTTP/1.1\r\n' +
+          var head = 'POST ' + path + ' HTTP/1.1\r\n' +
             'Host: ' + API_HOST + '\r\n' +
             'Authorization: Bearer ' + state.key + '\r\n' +
             'Content-Type: application/json\r\n' +
@@ -748,7 +1048,8 @@
     });
   }
 
-  function apiPostProxy(endpoint, body) {    var list = state.proxy ? [state.proxy] : proxyCandidates();
+  function apiPostProxy(path, body) {
+    var list = state.proxy ? [state.proxy] : proxyCandidates();
     var chain = Promise.reject(new Error('no proxy'));
     list.forEach(function (cand) {
       var h = typeof cand === 'string' ? cand.split(':')[0] : cand[0];
@@ -756,7 +1057,7 @@
       chain = chain.catch(function (err) {
         // 401/400 这类是接口答复，不是代理不可用，直接上抛，别继续换端口
         if (err && err.apiError) throw err;
-        return proxyPost(h, p, endpoint, body).then(function (r) {
+        return proxyPost(h, p, path, body).then(function (r) {
           state.proxy = h + ':' + p;
           logLine('proxy ok ' + h + ':' + p);
           return r;
@@ -766,17 +1067,23 @@
     return chain;
   }
 
+  // 图片接口的老入口：内部统一走 apiPostPath
   function apiPost(endpoint, body) {
-    return apiPostNode(endpoint, body).catch(function (e) {
+    return apiPostPath('/v1/images/' + endpoint, body);
+  }
+
+  // path 是完整路径，如 /v1/images/edits、/v1/chat/completions
+  function apiPostPath(path, body) {
+    return apiPostNode(path, body).catch(function (e) {
       if (e && e.apiError) throw e;
       if (!apiBlocked(e)) throw e;
       logLine('direct blocked ' + (e.code || e.message));
       setStatus('直连被拦，走本机代理等待出图…（约 10–60 秒）');
-      return apiPostProxy(endpoint, body).catch(function (e2) {
+      return apiPostProxy(path, body).catch(function (e2) {
         if (e2 && e2.apiError) throw e2;
         logLine('proxy fail ' + (e2 && e2.message));
         setStatus('代理不通，改走系统通道等待出图…');
-        return apiPostPs(endpoint, body);
+        return apiPostPs(path, body);
       });
     });
   }
@@ -901,8 +1208,1022 @@
     });
   }
 
+  // ---------- 风格样式库 ----------
+  // 数据来自 styles/catalog-styles.js（由 tools/build_styles.py 从 SenseNova-Skills 生成）
+  var STYLE_STORE = 'snb_style';
+  var style = {
+    lib: null,
+    id: '',
+    filter: '',
+    prevPrompt: null,   // 套用风格前用户自己写的提示词，供「撤销填入」
+    applied: false,     // 提示词框里现在装的是不是这个风格的模板
+    kind: '',           // '' 全部 / 'ec' 电商主图 / 'edit' 图片编辑
+    collapsed: true     // 风格库默认折叠
+  };
+
+  function styleById(id) {
+    if (!style.lib || !id) return null;
+    for (var i = 0; i < style.lib.styles.length; i++) {
+      if (style.lib.styles[i].id === id) return style.lib.styles[i];
+    }
+    return null;
+  }
+
+  function isStylePrompt(t) {
+    if (!style.lib || !t) return false;
+    for (var i = 0; i < style.lib.styles.length; i++) {
+      var s = style.lib.styles[i];
+      if (t === s.prompt || t === s.promptEn) return true;
+    }
+    return false;
+  }
+
+  function matchStyle(s, q) {
+    if (!q) return true;
+    var roles = (s.roles || []).map(function (r) { return r.zh + ' ' + r.en; }).join(' ');
+    var hay = [s.name, s.nameEn, s.ratio, roles, (s.preservedText || []).join(' ')].join(' ').toLowerCase();
+    return hay.indexOf(q) >= 0;
+  }
+
+  function renderStyleGrid() {
+    var box = $('styleGrid');
+    var q = String(style.filter || '').trim().toLowerCase();
+    box.innerHTML = '';
+    if (!style.lib) {
+      $('styleCount').textContent = '未加载';
+      $('styleEmpty').hidden = false;
+      $('styleEmpty').textContent = '风格库文件缺失：styles/catalog-styles.js';
+      return;
+    }
+    var list = style.lib.styles.filter(function (s) {
+      if (style.kind === 'ec' && s.category !== '电商主图') return false;
+      if (style.kind === 'poster' && s.category !== '海报') return false;
+      if (style.kind === 'edit' && (s.category === '电商主图' || s.category === '海报')) return false;
+      return matchStyle(s, q);
+    });
+    $('styleEmpty').hidden = list.length > 0;
+    if (!list.length) $('styleEmpty').textContent = '没有匹配的风格';
+    list.forEach(function (s) {
+      var card = document.createElement('div');
+      card.className = 's-card' + (s.id === style.id ? ' on' : '');
+      card.title = s.name + ' · ' + s.nameEn + ' · ' + s.ratio;
+      var th = document.createElement('div');
+      th.className = 's-thumb';
+      if (s.thumb) {
+        var img = document.createElement('img');
+        img.src = s.thumb;
+        img.alt = s.name;
+        img.loading = 'lazy';
+        img.onerror = function () { this.style.display = 'none'; };
+        th.appendChild(img);
+      } else {
+        var ph = document.createElement('span');
+        ph.className = 's-noimg';
+        ph.textContent = s.mode === 'generate' ? '文生图' : '预览待生成';
+        th.appendChild(ph);
+      }
+      var r = document.createElement('span');
+      r.className = 's-ratio';
+      r.textContent = s.ratio;
+      th.appendChild(r);
+      if (s.needs > 1) {
+        var m = document.createElement('span');
+        m.className = 's-multi';
+        m.textContent = s.needs + ' 图';
+        th.appendChild(m);
+      }
+      var nm = document.createElement('div');
+      nm.className = 's-name';
+      nm.textContent = s.name;
+      card.appendChild(th);
+      card.appendChild(nm);
+      card.onclick = function () { if (!state.busy) applyStyle(s.id, 'zh'); };
+      box.appendChild(card);
+    });
+    $('styleCount').textContent = (q || style.kind)
+      ? list.length + ' / ' + style.lib.count
+      : style.lib.count + ' 款';
+    renderKinds();
+  }
+
+  // 分组筛选：全部 / 电商主图 / 图片编辑
+  function renderKinds() {
+    var box = $('styleKinds');
+    if (!box || !style.lib) return;
+    var all = style.lib.styles;
+    var ec = 0, po = 0;
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].category === '电商主图') ec++;
+      else if (all[i].category === '海报') po++;
+    }
+    var items = [
+      { k: '', label: '全部 ' + all.length },
+      { k: 'ec', label: '电商 ' + ec },
+      { k: 'poster', label: '海报 ' + po },
+      { k: 'edit', label: '编辑 ' + (all.length - ec - po) }
+    ];
+    box.innerHTML = '';
+    items.forEach(function (it) {
+      var c = document.createElement('span');
+      c.className = 'chip' + (style.kind === it.k ? ' on' : '');
+      c.textContent = it.label;
+      c.onclick = function () {
+        if (state.busy) return;
+        style.kind = it.k;
+        renderStyleGrid();
+      };
+      box.appendChild(c);
+    });
+  }
+
+  function renderStyleDetail() {
+    var s = styleById(style.id);
+    var d = $('styleDetail');
+    if (!s) {
+      d.hidden = true;
+      $('styleTag').hidden = true;
+      return;
+    }
+    d.hidden = false;
+    if (s.preview) {
+      $('sdPrev').src = s.preview;
+      $('sdPrev').alt = s.name + ' 效果预览';
+      $('sdPrev').style.display = '';
+    } else {
+      $('sdPrev').removeAttribute('src');
+      $('sdPrev').style.display = 'none';
+    }
+    $('sdName').textContent = s.name;
+    $('sdNameEn').textContent = s.nameEn;
+    $('sdMeta').textContent = s.ratio + ' · ' + s.w + '×' + s.h + ' · ' +
+      (s.mode === 'generate' ? '文生图'
+        : (s.needs > 1 ? '需 ' + s.needs + ' 张输入图' : '编辑 · 单图'));
+    $('sdFillEn').disabled = !s.promptEn;
+    $('sdDesc').textContent = s.style + (s.effect ? ' ' + s.effect : '');
+    $('sdDescEn').textContent = s.styleEn;
+
+    var tx = $('sdTexts');
+    tx.innerHTML = '';
+    var texts = s.preservedText || [];
+    texts.slice(0, 8).forEach(function (t) {
+      var c = document.createElement('span');
+      c.className = 'chip';
+      c.textContent = t;
+      c.title = '模板要求原样保留的文字';
+      tx.appendChild(c);
+    });
+    if (texts.length > 8) {
+      var more = document.createElement('span');
+      more.className = 'chip';
+      more.textContent = '+' + (texts.length - 8);
+      tx.appendChild(more);
+    }
+
+    var warns = [];
+    if (s.mode === 'generate') {
+      warns.push(state.ref
+        ? '文生图模板：当前有参考图，会走编辑接口（按参考图重绘）。想纯文生图先点参考图的「清除」。'
+        : '文生图模板：不取参考图也能生成；想保住你的产品，先「取选区」带上它。');
+    } else if (s.needs > 1) {
+      var have = (state.ref ? 1 : 0) + (state.extraRefs || []).length;
+      if (have < s.needs) {
+        warns.push('这个模板要 ' + s.needs + ' 张输入图（' +
+          (s.roles || []).map(function (r) { return r.zh; }).join(' / ') +
+          '），当前 ' + have + ' 张；点「＋ 再加一张」补齐，按加入顺序对应。');
+      }
+    }
+    if (s.mode !== 'generate' && !state.ref) {
+      var hasSelNow = !!(state.doc && state.doc.sel && state.doc.sel.w > 1);
+      warns.push(hasSelNow
+        ? '已有选区，但还没导出成参考图：点「取选区」，或直接点「生成并回填」（会自动导出）。'
+        : '还没取参考图：先点「取选区／取整幅」，模板才会走编辑接口。');
+    }
+    var fr = fillRect();
+    if (fr && fr.w > 0 && fr.h > 0 && (state.ref || s.mode === 'generate')) {
+      var diff = Math.abs((s.w / s.h) / (fr.w / fr.h) - 1);
+      if (diff > 0.12) {
+        warns.push('模板画幅 ' + s.ratio + '，当前回填区 ' + fr.w + '×' + fr.h +
+          '，构图可能被裁；必要时先调选区。');
+      }
+    }
+    var w = $('sdWarn');
+    w.hidden = !warns.length;
+    w.textContent = warns.join(' ');
+
+    $('sdUndo').disabled = style.prevPrompt === null;
+    updateStyleTag();
+  }
+
+  // 标签只表示「提示词框里现在是这个模板」：重开面板只恢复选择，不谎报已套用
+  function updateStyleTag() {
+    var s = styleById(style.id);
+    var on = !!(s && style.applied);
+    $('styleTag').hidden = !on;
+    if (on) {
+      $('styleTag').textContent = '风格：' + s.name + ' ✕';
+      $('styleTag').title = '点一下取消风格（提示词保留）';
+    }
+  }
+
+  function applyStyle(id, lang) {
+    var s = styleById(id);
+    if (!s) return;
+    var text = lang === 'en' ? (s.promptEn || s.prompt) : s.prompt;
+    var cur = String($('prompt').value || '');
+    // 只记住「用户自己写的」原文，连续点风格不会把上一个风格提示词当成原文
+    if (cur && cur !== text && !isStylePrompt(cur)) style.prevPrompt = cur;
+    captureOrigin(cur);
+    style.id = id;
+    style.applied = true;
+    $('prompt').value = text;
+    $('pLen').textContent = text.length + ' 字';
+    fitPrompt();
+    // 电商模板里带产品占位符：填完直接把方括号选中，方便直接打字替换
+    var ph = text.indexOf('[在此处输入');
+    var hasPh = false;
+    if (ph >= 0) {
+      var phEnd = text.indexOf(']', ph);
+      if (phEnd > ph) {
+        hasPh = true;
+        var ta = $('prompt');
+        ta.focus();
+        ta.setSelectionRange(ph, phEnd + 1);
+      }
+    }
+    try { localStorage.setItem(STYLE_STORE, JSON.stringify({ id: id, lang: lang === 'en' ? 'en' : 'zh' })); } catch (e) { }
+    // 海报模板：显示文案输入框，按当前输入重建提示词
+    var hasPh = text.indexOf('[主标题]') >= 0 || text.indexOf('[副标题]') >= 0 || text.indexOf('[卖点1]') >= 0;
+    state.copyTpl = hasPh ? text : null;
+    $('copyBlock').hidden = !hasPh;
+    if (hasPh) applyCopy();
+    renderStyleGrid();
+    renderStyleDetail();
+    renderChips();   // 风格自带画幅时补「模板 x:x」快捷
+    setStatus('已套用「' + s.name + '」' + (lang === 'en' ? '（英文提示词）' : '') +
+      (hasPh ? ' · 已选中方括号里的示例，直接改成你的产品' : '') +
+      (s.needs > 1 ? ' · 模板需 ' + s.needs + ' 张图，当前只送 1 张' : '') + ' · 可「撤销填入」', 'ok');
+  }
+
+  // 用文案输入框替换模板里的 [主标题]/[副标题]/[卖点N]
+  function applyCopy() {
+    if (!state.copyTpl) return;
+    var v = state.copyTpl;
+    var main = String($('copyMain').value || '').trim();
+    var sub = String($('copySub').value || '').trim();
+    var sell = String($('copySell').value || '').replace(/[、,，]/g, String.fromCharCode(10)).split(String.fromCharCode(10))
+      .map(function (x) { return x.trim(); })
+      .filter(function (x) { return x; });
+    if (main) v = v.split('[主标题]').join(main);
+    if (sub) v = v.split('[副标题]').join(sub);
+    for (var i = 0; i < 3; i++) if (sell[i]) v = v.split('[卖点' + (i + 1) + ']').join(sell[i]);
+    var ta = $('prompt');
+    ta.value = v;
+    $('pLen').textContent = v.length + ' 字';
+    fitPrompt();
+  }
+
+  function undoStyleFill() {
+    if (style.prevPrompt === null) return;
+    $('prompt').value = style.prevPrompt;
+    $('pLen').textContent = style.prevPrompt.length + ' 字';
+    fitPrompt();
+    style.prevPrompt = null;
+    style.applied = false;
+    $('sdUndo').disabled = true;
+    updateStyleTag();
+    setStatus('已还原为套用风格前的提示词', 'ok');
+  }
+
+  function clearStyle() {
+    style.id = '';
+    style.prevPrompt = null;
+    style.applied = false;
+    state.copyTpl = null;
+    $('copyBlock').hidden = true;
+    try { localStorage.removeItem(STYLE_STORE); } catch (e) { }
+    $('styleTag').hidden = true;
+    renderStyleGrid();
+    renderStyleDetail();
+    renderChips();
+    setStatus('已取消风格选择（提示词保留）');
+  }
+
+  function initStyles() {
+    style.lib = window.SNB_STYLE_LIB || null;
+    if (style.lib && style.lib.styles) {
+      try {
+        var saved = JSON.parse(localStorage.getItem(STYLE_STORE) || 'null');
+        if (saved && styleById(saved.id)) style.id = saved.id;
+      } catch (e) { }
+    }
+    $('styleSearch').addEventListener('input', function () {
+      style.filter = $('styleSearch').value || '';
+      renderStyleGrid();
+    });
+    $('styleToggle').onclick = function () {
+      style.collapsed = !style.collapsed;
+      $('styleBody').classList.toggle('hide', style.collapsed);
+      $('styleToggle').textContent = style.collapsed ? '展开' : '收起';
+    };
+    $('sdFill').onclick = function () { if (style.id) applyStyle(style.id, 'zh'); };
+    $('sdFillEn').onclick = function () { if (style.id) applyStyle(style.id, 'en'); };
+    $('sdUndo').onclick = undoStyleFill;
+    $('revPrompt').onclick = reversePrompt;
+    $('expandPrompt').onclick = expandPrompt;
+    $('revUndo').onclick = undoRev;
+    $('sdClear').onclick = clearStyle;
+    $('styleTag').onclick = clearStyle;
+    $('styleBody').classList.toggle('hide', style.collapsed);
+    $('styleToggle').textContent = style.collapsed ? '展开' : '收起';
+    renderStyleGrid();
+    renderStyleDetail();
+    renderChips();   // 恢复上次选择的风格后，重算「模板 x:x」
+  }
+
+  // ---------- 反推提示词（图像理解） ----------
+  // 走日日新 OpenAI 兼容的 /v1/chat/completions，视觉模型看图后写回一段中文提示词
+  var VISION_MODEL = 'sensenova-6.8-flash-lite';
+  var rev = { undo: null };
+  var REV_SYSTEM = [
+    '你是资深图像提示词工程师，服务对象是 Photoshop 里的商汤日日新图像模型（生成 + 编辑一体）。',
+    '看一张图，写一段可以直接投喂给这个模型的中文提示词。',
+    '',
+    '输出规则：',
+    '1. 只输出提示词正文：不要开场白、不要解释、不要 Markdown 代码块。',
+    '2. 固定五段，每段以方括号开头，各 1–3 句：',
+    '   [主体与构图] 主体是什么、位置与占比、视角与景深、画面结构',
+    '   [光线与色彩] 光源方向与软硬、色调倾向、明暗对比、氛围',
+    '   [质感与细节] 材质、笔触或颗粒、边缘处理、值得保留的细节',
+    '   [文字] 画面里清晰可读的文字逐条用「」原样抄下；看不清或没有就写「无可读文字」',
+    '   [保持] 如果要基于这张图改图，必须保留的 2–3 个要点',
+    '3. 只描述画面里真实存在的东西，不要脑补；不确定的细节写「约」或直接省略。',
+    '4. 不要写「高清、8K、大师作品、获奖」这类空话，也不要写负面提示词。',
+    '5. 画面是插画/手绘就用画种和笔触描述（水彩、蜡笔、厚涂、纸雕等），不要当成照片。'
+  ].join(String.fromCharCode(10));
+
+  // 参考图压到 1280px 的 JPEG data URL：视觉接口按 token 计费，原图 PNG 太大
+  function refDataUrl(path, maxW) {
+    return new Promise(function (resolve) {
+      try {
+        var img = new Image();
+        img.onload = function () {
+          try {
+            var w = img.width, h = img.height;
+            if (w > maxW) { h = Math.round(h * maxW / w); w = maxW; }
+            var cv = document.createElement('canvas');
+            cv.width = w; cv.height = h;
+            var ctx = cv.getContext('2d');
+            ctx.fillStyle = '#fff';
+            ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(img, 0, 0, w, h);
+            resolve(cv.toDataURL('image/jpeg', 0.88));
+          } catch (e) { resolve(null); }
+        };
+        img.onerror = function () { resolve(null); };
+        img.src = 'file:///' + String(path).replace(/\\/g, '/').replace(/^\//, '');
+      } catch (e) { resolve(null); }
+    });
+  }
+
+  function cleanRev(t) {
+    return String(t || '').trim()
+      .replace(/^```[a-zA-Z]*\s*/, '').replace(/```\s*$/, '').trim();
+  }
+
+  function finishReason(res) {
+    return (res && res.choices && res.choices[0] && res.choices[0].finish_reason) || '';
+  }
+
+  // 提示词框随内容撑高（最多 340px）：长提示词只露 4 行时，看着像被截断
+  function fitPrompt() {
+    var el = $('prompt');
+    if (!el) return;
+    if (!el.value) { el.style.height = ''; return; }
+    el.style.height = 'auto';
+    var h = Math.min(340, Math.max(96, el.scrollHeight + 2));
+    el.style.height = h + 'px';
+    updateOriginUI();
+  }
+
+  function chatText(res) {
+    var msg = res && res.choices && res.choices[0] && res.choices[0].message;
+    var c = msg ? msg.content : null;
+    if (typeof c === 'string') return c;
+    if (Array.isArray(c)) {
+      return c.map(function (b) { return b && b.type === 'text' ? (b.text || '') : ''; }).join('');
+    }
+    return '';
+  }
+
+  // 统一走 /v1/chat/completions：
+  // - 网关不认 max_completion_tokens 时去掉重试
+  // - finish_reason=length（被截断）时把预算翻倍再要一次
+  async function chatCall(messages, maxTokens) {
+    var body = { model: VISION_MODEL, messages: messages };
+    var useMax = false;
+    if (maxTokens) { body.max_completion_tokens = maxTokens; useMax = true; }
+    var res;
+    try {
+      res = await apiPostPath('/v1/chat/completions', body);
+    } catch (e) {
+      if (!/max_completion_tokens|unknown|unsupported|invalid/i.test(e.message || '')) throw e;
+      delete body.max_completion_tokens;
+      useMax = false;
+      res = await apiPostPath('/v1/chat/completions', body);
+    }
+    var text = cleanRev(chatText(res));
+    var fin = finishReason(res);
+    if (fin === 'length' && useMax) {
+      logLine('chat truncated ' + text.length + ' chars, retry ' + (maxTokens * 2));
+      body.max_completion_tokens = maxTokens * 2;
+      var res2 = await apiPostPath('/v1/chat/completions', body);
+      var t2 = cleanRev(chatText(res2));
+      if (t2.length > text.length) { text = t2; fin = finishReason(res2); }
+    }
+    return { text: text, fin: fin };
+  }
+
+  // ---------- AI 扩写：一句话需求 → 完整提示词 ----------
+  var EXPAND_SYSTEM = [
+    '你是图像提示词工程师，服务对象是 Photoshop 里的商汤日日新图像模型（生成 + 编辑一体）。',
+    '用户会给一句话需求（有时附一段已有描述）。把它改写成一段可直接投喂给图像模型的中文提示词。',
+    '',
+    '规则：',
+    '1. 只输出提示词正文：不要解释、不要寒暄、不要 Markdown 代码块。',
+    '2. 保留用户的核心诉求和所有具体信息（产品、颜色、数量、要保留的文字），不要替换或编造具体事实。',
+    '3. 用户没说的地方按品类常识补全：主体位置与占比、视角、背景、光线方向、色调、材质质感、画面风格。',
+    '4. 用 3–5 个短段组织，每段以方括号开头（如 [主体与场景] [构图与视角] [光线与色彩] [材质与细节] [风格]），全文 200–350 字。',
+    '5. 如果用户已给出较完整的描述，保留其结构，只补缺项、删冗余，不要推翻重写。',
+    '6. 不写负面提示词，不写「高清、8K、大师作品」这类空话。'
+  ].join(String.fromCharCode(10));
+
+  // 给模型一点画面上下文：画幅与是不是改图
+  function expandContext() {
+    var f = fillRect();
+    var asp = '未定';
+    if (f && f.w > 0 && f.h > 0) {
+      var r = f.w / f.h, best = '', err = 9;
+      [[1, 1, '1:1'], [4, 3, '4:3'], [3, 4, '3:4'], [16, 9, '16:9'], [9, 16, '9:16'],
+       [3, 2, '3:2'], [2, 3, '2:3'], [8, 5, '8:5'], [4, 7, '4:7']].forEach(function (p) {
+        var e = Math.abs((p[0] / p[1]) / r - 1);
+        if (e < err) { err = e; best = p[2]; }
+      });
+      asp = err <= 0.06 ? best : r.toFixed(2) + ':1';
+    }
+    return '画幅：' + asp + '；模式：' + (state.ref ? '改图（有参考图）' : '文生图（无参考图）') + '。';
+  }
+
+  async function expandPrompt() {
+    if (state.busy) return;
+    if (!state.key) { setStatus('先填 API Key', 'bad'); return; }
+    var cur = String($('prompt').value || '').trim();
+    if (!cur) { setStatus('先在提示词框写一句需求，比如「把这个瓶子换成纯白背景，柔光」', 'bad'); return; }
+    setBusy(true);
+    var t0 = Date.now();
+    var tick = setInterval(function () {
+      if (statusKind) return;
+      $('status').textContent = statusBase + ' · ' + Math.round((Date.now() - t0) / 1000) + 's';
+    }, 1000);
+    try {
+      setStatus('正在扩写提示词（约 3–10 秒）…');
+      var out = await chatCall([
+        { role: 'system', content: EXPAND_SYSTEM },
+        { role: 'user', content: expandContext() + String.fromCharCode(10) + '需求：' + cur }
+      ], 1200);
+      var text = out.text;
+      if (!text) throw new Error('模型没有返回内容');
+      captureOrigin(cur);
+      rev.undo = cur;
+      $('prompt').value = text;
+      $('pLen').textContent = text.length + ' 字';
+      fitPrompt();
+      style.applied = false;
+      updateStyleTag();
+      $('revUndo').hidden = false;
+      logLine('expand ok ' + cur.length + '->' + text.length + ' finish=' + (out.fin || '?') +
+        ' ' + ((Date.now() - t0) / 1000).toFixed(1) + 's');
+      setStatus('扩写完成 · ' + text.length + ' 字 · 已填入提示词（可撤销）' +
+        (out.fin === 'length' ? ' · 可能不完整' : ''), out.fin === 'length' ? '' : 'ok');
+    } catch (e) {
+      logLine('expand err ' + (e && e.message ? e.message : e));
+      setStatus('扩写失败：' + (e && e.message ? e.message : e), 'bad');
+    } finally {
+      clearInterval(tick);
+      setBusy(false);
+    }
+  }
+
+  async function reversePrompt() {
+    if (state.busy) return;
+    if (!state.key) { setStatus('先填 API Key', 'bad'); return; }
+    setBusy(true);
+    var t0 = Date.now();
+    var tick = setInterval(function () {
+      if (statusKind) return;
+      $('status').textContent = statusBase + ' · ' + Math.round((Date.now() - t0) / 1000) + 's';
+    }, 1000);
+    try {
+      if (!(await refreshInfo())) { setStatus('先在 Photoshop 里打开一张图', 'bad'); return; }
+      if (!state.ref) {
+        var hasSel = !!(state.doc.sel && state.doc.sel.w > 1);
+        setStatus('正在导出' + (hasSel ? '当前选区' : '当前图层') + '…');
+        var er = await exportRefOnly(hasSel ? 'selection' : 'document');
+        if (!er.ok) { setStatus('反推需要一张图：' + er.msg, 'bad'); return; }
+        state.ref = er.ref;
+        state.extraRefs = [];
+        renderRefs();
+        renderFill();
+      }
+      var url = await refDataUrl(state.ref.path, 1280);
+      if (!url) {
+        var b64 = fs.readFileSync(state.ref.path).toString('base64');
+        url = 'data:image/png;base64,' + b64;
+      }
+      setStatus('正在看图反推提示词（约 5–20 秒）…');
+      var out = await chatCall([
+        { role: 'system', content: REV_SYSTEM },
+        { role: 'user', content: [
+          { type: 'text', text: '反推这张图的提示词。' },
+          { type: 'image_url', image_url: { url: url } }
+        ] }
+      ], 3000);
+      var text = out.text;
+      var fin = out.fin;
+      if (!text) throw new Error('模型没有返回文字');
+      var before = String($('prompt').value || '');
+      captureOrigin(before);
+      if (before && before !== text) rev.undo = before;
+      $('prompt').value = text;
+      $('pLen').textContent = text.length + ' 字';
+      fitPrompt();
+      style.applied = false;
+      updateStyleTag();
+      $('revUndo').hidden = rev.undo === null;
+      logLine('revprompt ok ' + text.length + ' chars finish=' + (fin || '?') +
+        ' ' + ((Date.now() - t0) / 1000).toFixed(1) + 's');
+      setStatus('反推完成 · ' + text.length + ' 字 · 已填入提示词（可撤销）' +
+        (fin === 'length' ? ' · 输出可能不完整，可再点一次' : ''), fin === 'length' ? '' : 'ok');
+    } catch (e) {
+      logLine('revprompt err ' + (e && e.message ? e.message : e));
+      setStatus('反推失败：' + (e && e.message ? e.message : e), 'bad');
+    } finally {
+      clearInterval(tick);
+      setBusy(false);
+    }
+  }
+
+  function undoRev() {
+    if (rev.undo === null) return;
+    $('prompt').value = rev.undo;
+    $('pLen').textContent = rev.undo.length + ' 字';
+    fitPrompt();
+    rev.undo = null;
+    $('revUndo').hidden = true;
+    setStatus('已还原为上一次改写前的提示词', 'ok');
+  }
+
+  // ---------- 图像到图层：视觉模型出分层计划，PS 按矩形切层 ----------
+  var PLAN_SYSTEM = [
+    '你是图像分层工程师。看一张海报或设计稿，把它拆成 3–8 个可独立编辑的图层。',
+    '只输出一个 JSON 数组，不要解释、不要 Markdown 代码块。每项字段：',
+    '{"name":"中文层名，不超过 8 字","kind":"background|text|object","box":[x,y,w,h]}',
+    'box 是归一化坐标（0–1，相对整张图），按元素实际占据的矩形给，宁可略大不要漏边。',
+    '顺序从底到顶；第一层必须是 background，覆盖整张图 [0,0,1,1]。',
+    '文字一层一行，用内容命名（例如「标题·捞柏杏」）；不要拆得过碎。'
+  ].join(String.fromCharCode(10));
+
+  function parsePlan(text) {
+    var t = String(text || '').replace(/^```[a-zA-Z]*\s*/, '').replace(/```\s*$/, '');
+    var a = t.indexOf('['), b = t.lastIndexOf(']');
+    if (a < 0 || b <= a) return null;
+    var arr;
+    try { arr = JSON.parse(t.slice(a, b + 1)); } catch (e) { return null; }
+    if (!arr || !arr.length) return null;
+    var out = [];
+    for (var i = 0; i < arr.length && out.length < 8; i++) {
+      var it = arr[i] || {};
+      var bx = it.box || it.bbox || [];
+      if (bx.length !== 4) continue;
+      var x = Math.max(0, Math.min(1, Number(bx[0])));
+      var y = Math.max(0, Math.min(1, Number(bx[1])));
+      var w = Math.max(0, Math.min(1, Number(bx[2])));
+      var h = Math.max(0, Math.min(1, Number(bx[3])));
+      if (!(w > 0.02 && h > 0.02)) continue;
+      if (x + w > 1) w = 1 - x;
+      if (y + h > 1) h = 1 - y;
+      out.push({
+        name: String(it.name || ('层' + (out.length + 1))).slice(0, 16),
+        kind: String(it.kind || 'object'),
+        box: [x, y, w, h]
+      });
+    }
+    return out.length ? out : null;
+  }
+
+  function loadImageEl(path) {
+    return new Promise(function (resolve) {
+      try {
+        var im = new Image();
+        im.onload = function () { resolve(im); };
+        im.onerror = function () { resolve(null); };
+        im.src = 'file:///' + String(path).replace(/\\/g, '/').replace(/\//, '');
+      } catch (e) { resolve(null); }
+    });
+  }
+
+
+  // 全局分割：背景 = 与边框连通、且接近边框主色的像素；前景按连通域归到计划里的框
+  function buildSplitLayers(img, iw, ih, plan, ref) {
+    var cv = document.createElement('canvas');
+    cv.width = iw; cv.height = ih;
+    var ctx = cv.getContext('2d');
+    ctx.drawImage(img, 0, 0, iw, ih);
+    var src;
+    try { src = ctx.getImageData(0, 0, iw, ih); } catch (e) { return []; }
+    var d = src.data, n = iw * ih;
+
+    // 边框主色（中位数）
+    var rs = [], gs = [], bs = [];
+    var st = Math.max(1, Math.floor(Math.min(iw, ih) / 200));
+    function addEdge(x, y) {
+      var p = (y * iw + x) * 4;
+      rs.push(d[p]); gs.push(d[p + 1]); bs.push(d[p + 2]);
+    }
+    for (var x = 0; x < iw; x += st) { addEdge(x, 0); addEdge(x, ih - 1); }
+    for (var y = 0; y < ih; y += st) { addEdge(0, y); addEdge(iw - 1, y); }
+    function med(arr) { arr.sort(function (a, b) { return a - b; }); return arr[arr.length >> 1]; }
+    var br = med(rs), bgc = med(gs), bb = med(bs);
+
+    // 背景：从边框出发的洪水填充（容差 16）
+    var tol = 16, tol2 = tol * tol * 3;
+    var bgMask = new Uint8Array(n);
+    var stack = [];
+    for (var sx = 0; sx < iw; sx++) { stack.push(sx); stack.push((ih - 1) * iw + sx); }
+    for (var sy = 0; sy < ih; sy++) { stack.push(sy * iw); stack.push(sy * iw + iw - 1); }
+    while (stack.length) {
+      var q = stack.pop();
+      if (bgMask[q]) continue;
+      var j = q * 4;
+      var dr = d[j] - br, dg = d[j + 1] - bgc, db = d[j + 2] - bb;
+      if (dr * dr + dg * dg + db * db > tol2) continue;
+      bgMask[q] = 1;
+      var qx = q % iw, qy = (q - qx) / iw;
+      if (qx > 0) stack.push(q - 1);
+      if (qx < iw - 1) stack.push(q + 1);
+      if (qy > 0) stack.push(q - iw);
+      if (qy < ih - 1) stack.push(q + iw);
+    }
+
+    // 前景连通域
+    var lab = new Int32Array(n), cnt = 0, stats = [null];
+    for (var p = 0; p < n; p++) {
+      if (bgMask[p] || lab[p]) continue;
+      cnt++;
+      var q2 = [p], s0 = { area: 0, sx: 0, sy: 0, minx: iw, miny: ih, maxx: 0, maxy: 0 };
+      lab[p] = cnt;
+      while (q2.length) {
+        var c = q2.pop();
+        var cx = c % iw, cy = (c - cx) / iw;
+        s0.area++; s0.sx += cx; s0.sy += cy;
+        if (cx < s0.minx) s0.minx = cx;
+        if (cx > s0.maxx) s0.maxx = cx;
+        if (cy < s0.miny) s0.miny = cy;
+        if (cy > s0.maxy) s0.maxy = cy;
+        if (cx > 0 && !bgMask[c - 1] && !lab[c - 1]) { lab[c - 1] = cnt; q2.push(c - 1); }
+        if (cx < iw - 1 && !bgMask[c + 1] && !lab[c + 1]) { lab[c + 1] = cnt; q2.push(c + 1); }
+        if (cy > 0 && !bgMask[c - iw] && !lab[c - iw]) { lab[c - iw] = cnt; q2.push(c - iw); }
+        if (cy < ih - 1 && !bgMask[c + iw] && !lab[c + iw]) { lab[c + iw] = cnt; q2.push(c + iw); }
+      }
+      stats.push(s0);
+    }
+
+    // 连通域归属：质心落在哪个框就归哪层，否则归最近的框
+    var minArea = Math.max(24, n * 0.00015);
+    var owner = new Int32Array(cnt + 1);
+    for (var k = 1; k <= cnt; k++) {
+      owner[k] = -1;
+      var s1 = stats[k];
+      if (!s1 || s1.area < minArea) continue;
+      var ccx = s1.sx / s1.area / iw, ccy = s1.sy / s1.area / ih;
+      // 从第 2 层开始找：第 1 层是背景，框覆盖全图，会把所有连通域都吃掉
+      var best = -1, bestD = 1e9;
+      for (var li = 1; li < plan.length; li++) {
+        var b = plan[li].box;
+        if (ccx >= b[0] && ccx <= b[0] + b[2] && ccy >= b[1] && ccy <= b[1] + b[3]) { best = li; break; }
+        var dx = ccx - (b[0] + b[2] / 2), dy = ccy - (b[1] + b[3] / 2);
+        var dd = dx * dx + dy * dy;
+        if (dd < bestD) { bestD = dd; best = li; }
+      }
+      owner[k] = best;
+    }
+
+    // 每层收集自己的连通域
+    var byLayer = [];
+    for (var z = 0; z < plan.length; z++) byLayer.push([]);
+    for (var k2 = 1; k2 <= cnt; k2++) {
+      if (owner[k2] >= 0) byLayer[owner[k2]].push(k2);
+    }
+
+    var items = [];
+    for (var li2 = 0; li2 < plan.length; li2++) {
+      var isBg = (li2 === 0);
+      var rx, ry, rw, rh;   // 这一层在导出图里的像素范围
+      if (isBg) {
+        // 背景层强制铺满，避免模型给的框偏小导致整张图出洞
+        rx = 0; ry = 0; rw = iw; rh = ih;
+      } else {
+        var ids = byLayer[li2];
+        if (!ids.length) continue;   // 这层没分到连通域，跳过
+        var mnx = iw, mny = ih, mxx = 0, mxy = 0;
+        for (var q3 = 0; q3 < ids.length; q3++) {
+          var s3 = stats[ids[q3]];
+          if (s3.minx < mnx) mnx = s3.minx;
+          if (s3.miny < mny) mny = s3.miny;
+          if (s3.maxx > mxx) mxx = s3.maxx;
+          if (s3.maxy > mxy) mxy = s3.maxy;
+        }
+        rx = mnx; ry = mny; rw = mxx - mnx + 1; rh = mxy - mny + 1;
+      }
+      if (rw < 8 || rh < 8) continue;
+      var c2 = document.createElement('canvas');
+      c2.width = rw; c2.height = rh;
+      var ctx2 = c2.getContext('2d');
+      if (isBg) {
+        ctx2.drawImage(img, rx, ry, rw, rh, 0, 0, rw, rh);
+      } else {
+        var out = ctx2.createImageData(rw, rh), od = out.data;
+        for (var yy = 0; yy < rh; yy++) {
+          var rowP = (ry + yy) * iw + rx;
+          for (var xx = 0; xx < rw; xx++) {
+            var pp = rowP + xx;
+            var l3 = lab[pp];
+            if (l3 && owner[l3] === li2) {
+              var si = pp * 4, di = (yy * rw + xx) * 4;
+              od[di] = d[si]; od[di + 1] = d[si + 1]; od[di + 2] = d[si + 2]; od[di + 3] = 255;
+            }
+          }
+        }
+        ctx2.putImageData(out, 0, 0);
+      }
+      var durl = c2.toDataURL('image/png');
+      var fp = pathMod.join(state.tmp, 'split_' + Date.now() + '_' + li2 + '.png');
+      fs.writeFileSync(fp, Buffer.from(durl.slice(durl.indexOf(',') + 1), 'base64'));
+      items.push({
+        path: fp,
+        x: ref.x + (rx / iw) * ref.rw,
+        y: ref.y + (ry / ih) * ref.rh,
+        w: (rw / iw) * ref.rw,
+        h: (rh / ih) * ref.rh,
+        name: plan[li2].name,
+        alpha: !isBg
+      });
+    }
+    return items;
+  }
+
+  async function splitToLayers() {
+    if (state.busy) return;
+    if (!state.key) { setStatus('先填 API Key', 'bad'); return; }
+    setBusy(true);
+    var t0 = Date.now();
+    var tick = setInterval(function () {
+      if (statusKind) return;
+      $('status').textContent = statusBase + ' · ' + Math.round((Date.now() - t0) / 1000) + 's';
+    }, 1000);
+    try {
+      if (!(await refreshInfo())) { setStatus('先在 Photoshop 里打开一张图', 'bad'); return; }
+      var hasSel = !!(state.doc.sel && state.doc.sel.w > 1);
+      setStatus('正在导出画面…');
+      var er = await exportRefOnly(hasSel ? 'selection' : 'document', 2560);
+      if (!er.ok) { setStatus(er.msg, 'bad'); return; }
+      var ref = er.ref;
+      var img = await loadImageEl(ref.path);
+      if (!img) throw new Error('读不到导出的画面');
+      var iw = img.naturalWidth || ref.w, ih = img.naturalHeight || ref.h;
+
+      var j = await refJpeg(ref.path, 1280);
+      var url = j ? j.url : null;
+      if (!url) {
+        var b64src = fs.readFileSync(ref.path).toString('base64');
+        url = 'data:image/png;base64,' + b64src;
+      }
+      setStatus('正在识别元素、生成分层计划…');
+      var out = await chatCall([
+        { role: 'system', content: PLAN_SYSTEM },
+        { role: 'user', content: [
+          { type: 'text', text: '把这张图拆成可编辑图层，输出 JSON 数组。' },
+          { type: 'image_url', image_url: { url: url } }
+        ] }
+      ], 1500);
+      var plan = parsePlan(out.text);
+      if (!plan) throw new Error('模型没给出可用的分层计划');
+      var names = [];
+      for (var i = 0; i < plan.length; i++) names.push(plan[i].name);
+      logLine('plan ' + plan.length + ': ' + names.join(' / '));
+
+      setStatus('正在分割前景、按计划分层…');
+      var items = buildSplitLayers(img, iw, ih, plan, ref);
+      var matted = 0;
+      for (var q = 0; q < items.length; q++) if (items[q].alpha) matted++;
+      if (!items.length) throw new Error('没有可切的区域');
+      logLine('split items ' + items.length + ', matted ' + matted);
+
+      // 有背景层时才隐藏原层：否则会把底图藏起来，画面出洞
+      var payload = { items: items, hideSrc: (plan[0] && plan[0].kind === 'background' && items.length && items[0].alpha === false) ? 1 : 0 };
+      var raw = await hostEval('placeSplitLayers(' + JSON.stringify(JSON.stringify(payload)) + ')', 120000);
+      var r = parse(raw);
+      if (!r || !r.ok) throw new Error('放置图层失败：' + String(raw).slice(0, 120));
+      $('splitState').textContent = r.n + ' 层';
+      logLine('split ok ' + r.n + ' layers in ' + r.group);
+      setStatus('已拆成 ' + r.n + ' 层（' + matted + ' 层透明底）· 组「' + r.group + '」', 'ok');
+      refreshInfo();
+    } catch (e) {
+      logLine('split err ' + (e && e.message ? e.message : e));
+      setStatus('拆层失败：' + (e && e.message ? e.message : e), 'bad');
+    } finally {
+      clearInterval(tick);
+      setBusy(false);
+    }
+  }
+
+  // 生成后自检：视觉模型找文字错误 → 带修正意见重生成一次
+  async function selfCorrect(buf, prompt, body) {
+    try {
+      var b64 = buf.toString('base64');
+      var url = b64.length <= 8 * 1024 * 1024 ? ('data:image/png;base64,' + b64) : null;
+      if (!url) {
+        var tf = pathMod.join(state.tmp, 'fixsrc_' + Date.now() + '.png');
+        fs.writeFileSync(tf, buf);
+        var j = await refJpeg(tf, 1600);
+        url = j ? j.url : null;
+      }
+      if (!url) return null;
+      setStatus('正在自检画面文字…');
+      var out = await chatCall([
+        { role: 'system', content: FIX_SYSTEM },
+        { role: 'user', content: [
+          { type: 'text', text: '原提示词要求：' + prompt + '。检查这张图的文字是否符合要求；没问题输出：无' },
+          { type: 'image_url', image_url: { url: url } }
+        ] }
+      ], 900);
+      var crit = String(out.text || '').trim();
+      if (!crit || crit === '无' || crit.indexOf('改为') < 0) {
+        logLine('selffix: clean');
+        return null;
+      }
+      logLine('selffix crit: ' + crit.replace(/\s+/g, ' ').slice(0, 200));
+      setStatus('自修正：发现文字问题，正在重新生成…');
+      var body2 = {
+        model: MODEL,
+        prompt: prompt + '。【修正意见】' + crit + '。只修正上述文字，其余构图、光影、材质、位置保持不变。',
+        n: 1,
+        watermark: state.watermark,
+        prompt_extend: false,
+        response_format: 'b64_json'
+      };
+      if (body && body.images) body2.images = body.images;
+      if (body && body.size) body2.size = body.size;
+      var res = await apiPostPath(body && body.images ? '/v1/images/edits' : '/v1/images/generations', body2);
+      var item = res && res.data && res.data[0];
+      if (!item) return null;
+      var buf2 = item.b64_json ? Buffer.from(item.b64_json, 'base64') : await downloadBinary(item.url);
+      if (!buf2 || buf2.length < 20000) return null;
+      logLine('selffix ok ' + pngDim(buf2));
+      return { buf: buf2, crit: crit };
+    } catch (e) {
+      logLine('selffix err ' + (e && e.message));
+      return null;
+    }
+  }
+
+  // 海报纠错重绘：拿上一版成图当底稿，对照原提示词挑错 → /images/edits 重绘 → 新建图层
+  async function fixRedraw() {
+    if (state.busy) return;
+    if (!state.lastShot || !state.lastPrompt) { setStatus('先生成一版，再点纠错重绘', 'bad'); return; }
+    if (!state.key) { setStatus('先填 API Key', 'bad'); return; }
+    setBusy(true);
+    var t0 = Date.now();
+    var tick = setInterval(function () {
+      if (statusKind) return;
+      $('status').textContent = statusBase + ' · ' + Math.round((Date.now() - t0) / 1000) + 's';
+    }, 1000);
+    try {
+      setStatus('正在对照原提示词检查文字…');
+      var b64 = fs.readFileSync(state.lastShot.path).toString('base64');
+      var url = 'data:image/png;base64,' + b64;
+      var out = await chatCall([
+        { role: 'system', content: FIX_SYSTEM },
+        { role: 'user', content: [
+          { type: 'text', text: '原提示词要求：' + state.lastPrompt + '。检查这张图的文字是否符合要求；没问题输出：无' },
+          { type: 'image_url', image_url: { url: url } }
+        ] }
+      ], 900);
+      var crit = String(out.text || '').trim();
+      if (!crit || crit === '无' || crit.indexOf('改为') < 0) {
+        setStatus('没发现文字错误，不用重绘', 'ok');
+        return;
+      }
+      logLine('fixredraw crit: ' + crit.replace(/\s+/g, ' ').slice(0, 200));
+      setStatus('发现文字问题，正在重绘…');
+      var body = {
+        model: MODEL,
+        prompt: state.lastPrompt + '。【修正意见】' + crit + '。严格只修正上述文字，其余构图、光影、材质、位置保持不变。',
+        n: 1,
+        watermark: state.watermark,
+        prompt_extend: false,
+        response_format: 'b64_json',
+        images: [{ image_url: url }],
+        size: (state.lastShot.w && state.lastShot.h) ? (state.lastShot.w + 'x' + state.lastShot.h) : 'auto'
+      };
+      var res = await apiPostPath('/v1/images/edits', body);
+      var item = res && res.data && res.data[0];
+      if (!item) throw new Error('重绘没有返回图片');
+      var buf = item.b64_json ? Buffer.from(item.b64_json, 'base64') : await downloadBinary(item.url);
+      if (!buf || buf.length < 20000) throw new Error('重绘图片数据异常');
+      var file = pathMod.join(state.tmp, 'fix_' + Date.now() + '.png');
+      fs.writeFileSync(file, buf);
+      var rc = state.lastShot.rect || { x: 0, y: 0, w: state.lastShot.w, h: state.lastShot.h };
+      var raw = await hostEval(
+        'placeImage(' + JSON.stringify(file) + ',' + rc.x + ',' + rc.y + ',' + rc.w + ',' + rc.h + ',' +
+        (state.lastShot.stretch ? 'true' : 'false') + ',' + (state.lastShot.feather || 0) + ',' +
+        (state.lastShot.matchTex ? 'true' : 'false') + ',0)',
+        60000
+      );
+      var pr = parse(raw);
+      if (!pr || !pr.ok) throw new Error('重绘回填失败：' + String(raw).slice(0, 100));
+      state.fixCount = (state.fixCount || 0) + 1;
+      logLine('fixredraw ok ' + pr.layer + ' v' + state.fixCount);
+      setStatus('已纠错重绘并新建图层「' + pr.layer + '」（第 ' + state.fixCount + ' 版）· 与上一版叠着可对比', 'ok');
+    } catch (e) {
+      logLine('fixredraw err ' + (e && e.message ? e.message : e));
+      setStatus('纠错重绘失败：' + (e && e.message ? e.message : e), 'bad');
+    } finally {
+      clearInterval(tick);
+      setBusy(false);
+    }
+  }
+
   // ---------- 主流程 ----------
-  function buildBody(prompt, ref) {
+  // 参考图转 JPEG data URL：接口限制 10MB/图，PS 导出的 2048 PNG 常有 10MB+
+  function refJpeg(path, maxW) {
+    return new Promise(function (resolve) {
+      try {
+        var img = new Image();
+        img.onload = function () {
+          try {
+            var w = img.width, h = img.height;
+            var k = Math.min(1, maxW / Math.max(w, h));
+            w = Math.max(1, Math.round(w * k));
+            h = Math.max(1, Math.round(h * k));
+            // 接口要求长宽比 ≤ 3:1：超了就在短边补白，别让整张图被拒
+            var cw = w, ch = h, ox = 0, oy = 0;
+            if (Math.max(w, h) / Math.min(w, h) > 3) {
+              if (w >= h) { ch = Math.round(w / 3); oy = Math.round((ch - h) / 2); }
+              else { cw = Math.round(h / 3); ox = Math.round((cw - w) / 2); }
+            }
+            var cv = document.createElement('canvas');
+            cv.width = cw; cv.height = ch;
+            var ctx = cv.getContext('2d');
+            ctx.fillStyle = '#fff';
+            ctx.fillRect(0, 0, cw, ch);
+            ctx.drawImage(img, ox, oy, w, h);
+            resolve({ url: cv.toDataURL('image/jpeg', 0.9), w: cw, h: ch });
+          } catch (e) { resolve(null); }
+        };
+        img.onerror = function () { resolve(null); };
+        img.src = 'file:///' + String(path).replace(/\\/g, '/').replace(/^\//, '');
+      } catch (e) { resolve(null); }
+    });
+  }
+
+  async function buildImages(refs) {
+    var out = [];
+    var steps = [2048, 1600, 1280, 1024];
+    for (var i = 0; i < refs.length; i++) {
+      var j = null;
+      for (var k = 0; k < steps.length; k++) {
+        j = await refJpeg(refs[i].path, steps[k]);
+        if (!j) break;
+        if (j.url.length <= 6 * 1024 * 1024) break;
+      }
+      if (j) {
+        logLine('img' + i + ' ' + j.w + 'x' + j.h + ' ' +
+          (j.url.length / 1048576).toFixed(2) + 'MB jpeg');
+        out.push({ image_url: j.url });
+        continue;
+      }
+      // canvas 不可用时退回 PNG，但先卡住接口的 10MB 上限（base64 约 1.37 倍）
+      var b64 = fs.readFileSync(refs[i].path).toString('base64');
+      if (b64.length > 7 * 1024 * 1024) {
+        throw new Error('参考图太大（约 ' + (b64.length * 1.37 / 1048576).toFixed(0) +
+          'MB），请缩小选区或换小一点的图层再试');
+      }
+      logLine('img' + i + ' png ' + (b64.length / 1048576).toFixed(2) + 'MB');
+      out.push({ image_url: 'data:image/png;base64,' + b64 });
+    }
+    return out;
+  }
+  function buildBody(prompt, ref, images) {
     var hasRef = !!ref;
     var size = pxSize();
     var body = {
@@ -910,12 +2231,12 @@
       prompt: prompt,
       n: 1,
       watermark: state.watermark,
-      prompt_extend: !!state.enhance,
+      prompt_extend: false,   // 平台侧固定增强已停用：改写交给面板里的「AI 扩写」
       response_format: 'b64_json'
     };
     if (hasRef) {
-      var b64 = fs.readFileSync(ref.path).toString('base64');
-      body.images = [{ image_url: 'data:image/png;base64,' + b64 }];
+      if (!images || !images.length) throw new Error('参考图没准备好');
+      body.images = images;
       body.size = size || 'auto';
     } else {
       body.size = size || (state.sizeClass === '4K' ? '4K' : '2K');
@@ -926,13 +2247,29 @@
   async function run() {
     if (state.busy) { setStatus('上一步还在跑，稍等'); return; }
     if (!state.key) { setStatus('先填 API Key', 'bad'); return; }
+    state.canceled = false;
     var prompt = String($('prompt').value || '').trim();
     if (!prompt) { setStatus('提示词是空的', 'bad'); return; }
     if (!(await refreshInfo())) { setStatus('没有打开的文档', 'bad'); return; }
-    if (state.layerOnly && state.ref && state.ref.layerOnly && state.ref.layerId &&
-        state.doc.layerId !== state.ref.layerId) {
-      setStatus('当前选中的图层和参考图不是同一层，请重新点「取整幅／取选区」', 'bad');
-      return;
+    // 风格都是编辑模板：没手动取图就用当前选区（或当前图层）自动导一张，
+    // 别让用户卡在「拉了选框 ≠ 取了参考图」上。
+    var curStyle = styleById(style.id);
+    if (curStyle && curStyle.mode === 'edit' && !state.ref) {
+      var st = curStyle;
+      var hasSel = !!(state.doc.sel && state.doc.sel.w > 1);
+      setStatus('「' + (st ? st.name : '所选风格') + '」需要参考图，正在把' +
+        (hasSel ? '当前选区' : '当前图层') + '导出…');
+      var er = await exportRefOnly(hasSel ? 'selection' : 'document');
+      if (!er.ok) {
+        setStatus('「' + (st ? st.name : '所选风格') + '」是编辑模板：' + er.msg, 'bad');
+        return;
+      }
+      state.ref = er.ref;
+      state.extraRefs = [];
+      renderRefs();
+      renderFill();
+      logLine('style autoref ' + er.ref.w + 'x' + er.ref.h + (hasSel ? ' sel' : ' layer'));
+      setStatus('参考图已就绪 ' + er.ref.w + '×' + er.ref.h + '，继续生成…');
     }
 
     // 本次任务使用独立快照：等待出图期间即使界面状态变化，也不会中途换参考图/对齐/回填参数
@@ -959,7 +2296,36 @@
         throw new Error('当前图层是空的，或没有可回填的区域');
       }
       var aboveId = (task.layerOnly && task.ref && task.ref.layerOnly && task.ref.layerId) ? task.ref.layerId : 0;
-      var built = buildBody(prompt, task.ref);
+      // 生成前 AI 扩写：只对短提示词做（长模板再扩写既慢又容易改味）
+      if (state.aiExpand) {
+        if (prompt.length <= 300) {
+          setStatus('生成前扩写提示词…');
+          var ex = await chatCall([
+            { role: 'system', content: EXPAND_SYSTEM },
+            { role: 'user', content: expandContext() + String.fromCharCode(10) + '需求：' + prompt }
+          ], 1200);
+          if (ex.text && ex.text.length > prompt.length) {
+            captureOrigin(prompt);
+            prompt = ex.text;
+            $('prompt').value = prompt;
+            $('pLen').textContent = prompt.length + ' 字';
+            fitPrompt();
+            style.applied = false;
+            updateStyleTag();
+            logLine('auto expand ' + prompt.length + ' chars finish=' + (ex.fin || '?'));
+          } else {
+            logLine('auto expand skipped: no longer text');
+          }
+        } else {
+          logLine('auto expand skip: prompt ' + prompt.length + ' chars');
+        }
+      }
+      state.lastPrompt = prompt;
+      var refList = task.ref ? [task.ref].concat(state.extraRefs || []) : [];
+      var imgs = refList.length ? await buildImages(refList) : null;
+      if (refList.length) logLine('refs ' + refList.length);
+      var built = buildBody(prompt, task.ref, imgs);
+      if (style.id) logLine('style ' + style.id + ' ' + (prompt === (styleById(style.id) || {}).promptEn ? 'en' : 'zh'));
       var endpoint = built.hasRef ? 'edits' : 'generations';
       setStatus((built.hasRef ? '正在按参考图改图' : '正在文生图') + '（' + (built.body.size) + '）…');
 
@@ -984,8 +2350,25 @@
       }
       if (!buf || buf.length < 20000) throw new Error('图片数据异常（' + (buf ? buf.length : 0) + ' 字节）');
 
+      var fixedNote = '';
+      if (state.selfFix) {
+        var fix = await selfCorrect(buf, prompt, built.body);
+        if (fix && fix.buf) { buf = fix.buf; fixedNote = ' · 自修正'; }
+      }
       var file = pathMod.join(state.tmp, 'shot_' + Date.now() + '.png');
       fs.writeFileSync(file, buf);
+      var shotDim = pngDim(buf).split('x');
+      state.lastShot = {
+        path: file,
+        w: parseInt(shotDim[0], 10) || 0,
+        h: parseInt(shotDim[1], 10) || 0,
+        layer: '',
+        rect: { x: fill.x, y: fill.y, w: fill.w, h: fill.h },
+        stretch: task.stretch,
+        feather: feather,
+        matchTex: task.matchTex
+      };
+      updateResultBtns();
       setStatus('已出图，正在对齐并回填 Photoshop…');
 
       // 记录出图像素与回填区尺寸：两者一致说明没有缩放，锐度就只来自模型本身
@@ -997,7 +2380,9 @@
       // 并平移到对齐位置（少掉的那几像素边缘由原图补上，所以不会留白）。
       var pf = { x: fill.x, y: fill.y, w: fill.w, h: fill.h };
       var alignNote = '';
-      if (task.autoAlign && task.ref) {
+      if (task.autoAlign && task.ref && task.ref.mode === 'file') {
+        logLine('align skip: imported ref');
+      } else if (task.autoAlign && task.ref) {
         setStatus('已出图，正在自动对齐回填…');
         try {
           // estimateAlign 会把两张图都压到回填区的 W:H。stretch=true 时这个非等比拉伸也会
@@ -1026,6 +2411,7 @@
         } catch (eAl) { logLine('align err ' + eAl.message); }
       }
 
+      if (state.canceled) throw new Error('已取消');
       // 等待期间的文档切换/画布缩放保护：回填坐标是按开始时的文档算的，不对就绝不落层
       var nowInfo = parse(await hostEval('getInfo()', 8000));
       if (!nowInfo || !nowInfo.doc || nowInfo.docId !== task.docId ||
@@ -1044,14 +2430,16 @@
       if (!r || !r.ok) throw new Error('回填失败：' + String(raw).slice(0, 120));
       logLine('mask ' + (r.masked ? 'ok' : (r.maskError ? 'FAIL ' + r.maskError : 'off')));
 
+      if (state.lastShot) state.lastShot.layer = r.layer;
       setStatus('完成 · ' + r.layer + ' · ' + r.w + '×' + r.h +
         (r.masked ? ' · 羽化' : '') + (r.textured ? ' · 质感匹配' : '') +
         (r.maskError ? ' · 羽化失败：' + String(r.maskError).slice(0, 60) : '') +
-        alignNote +
+        alignNote + fixedNote +
         ' · 用时 ' + ((Date.now() - t0) / 1000).toFixed(1) + 's', 'ok');
       trimTemp();
     } catch (e) {
-      setStatus('失败：' + e.message, 'bad');
+      if (state.canceled) setStatus('已取消（未回填）', 'bad');
+      else setStatus('失败：' + e.message, 'bad');
     } finally {
       if (tick) clearInterval(tick);
       setBusy(false);
@@ -1109,10 +2497,19 @@
   async function boot() {
     loadKey();
     renderChips();
+    initStyles();
     $('pLen').textContent = '0 字';
 
     $('prompt').addEventListener('input', function () {
-      $('pLen').textContent = String($('prompt').value || '').length + ' 字';
+      var v = String($('prompt').value || '');
+      $('pLen').textContent = v.length + ' 字';
+      // 手动改过就不再冒充「这是模板原文」
+      fitPrompt();
+      updateOriginUI();
+      if (style.applied) {
+        var s = styleById(style.id);
+        if (!s || (v !== s.prompt && v !== s.promptEn)) { style.applied = false; updateStyleTag(); }
+      }
     });
 
     if (!window.__adobe_cep__) {
@@ -1155,6 +2552,20 @@
     $('refSel').onclick = function () { grabRef('selection'); };
     $('refDoc').onclick = function () { grabRef('document'); };
     $('refClear').onclick = clearRef;
+    $('refAdd').onclick = importRefs;
+    $('refAddSel').onclick = addRef;
+    $('splitLayers').onclick = splitToLayers;
+    $('copyMain').addEventListener('input', applyCopy);
+    $('copySub').addEventListener('input', applyCopy);
+    $('copySell').addEventListener('input', applyCopy);
+    $('selfFix').onchange = function () { state.selfFix = $('selfFix').checked; };
+    $('fixRedraw').onclick = fixRedraw;
+    $('originToggle').onclick = toggleOrigin;
+    $('originRestore').onclick = restoreOrigin;
+    $('runCancel').onclick = cancelRun;
+    $('runView').onclick = viewShot;
+    $('runExport').onclick = exportShot;
+    $('viewer').onclick = function () { $('viewer').hidden = true; };
     $('layerOnly').onchange = function () {
       state.layerOnly = $('layerOnly').checked;
       if (state.ref) clearRef();
@@ -1164,17 +2575,22 @@
     $('autoAlign').onchange = function () { state.autoAlign = $('autoAlign').checked; };
     $('stretch').onchange = function () { state.stretch = $('stretch').checked; };
     $('wm').onchange = function () { state.watermark = $('wm').checked; };
-    $('enhance').onchange = function () { state.enhance = $('enhance').checked; };
+    $('aiExpand').onchange = function () { state.aiExpand = $('aiExpand').checked; };
     $('matchTex').onchange = function () { state.matchTex = $('matchTex').checked; };
 
     PRESETS.forEach(function (p) {
       var c = document.createElement('span');
       c.className = 'chip';
-      c.textContent = p.length > 14 ? p.slice(0, 14) + '…' : p;
-      c.title = p;
+      c.textContent = p.label;
+      c.title = p.text;
       c.onclick = function () {
-        $('prompt').value = p;
-        $('pLen').textContent = p.length + ' 字';
+        if (state.busy) return;
+        var ta = $('prompt');
+        ta.value = p.text;
+        $('pLen').textContent = p.text.length + ' 字';
+        fitPrompt();
+        var i = p.text.indexOf('<'), j = p.text.indexOf('>', i);
+        if (i >= 0 && j > i) { ta.focus(); ta.setSelectionRange(i, j + 1); }
       };
       $('presets').appendChild(c);
     });

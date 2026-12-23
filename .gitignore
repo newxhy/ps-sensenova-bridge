@@ -19,3 +19,18 @@ node_modules/
 
 # 本地交接文档，不发公开仓库
 HANDOFF.md
+
+# 构建下载缓存（预览图原图，可由 build_styles.py 重新拉）
+tools/source/assets/
+
+# 自建预览源图：PNG 原图不入库，压缩后的 webp 入库
+tools/source/custom/*.png
+
+# 上游参考文档与抓取缓存（联网可取，不随仓库分发）
+tools/source/*.md
+tools/source/*.py
+tools/source/asset-sizes.json
+# 上游工作台源码（仅参考，不入库）
+tools/source/app.js
+tools/source/i18n.js
+tools/source/index.html

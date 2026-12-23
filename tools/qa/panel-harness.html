@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<base href="/com.sensenova.ps.bridge/" />
+<title>面板 QA harness</title>
+<link rel="stylesheet" href="styles.css" />
+<style>
+  html,body{width:340px;height:900px}
+  #qaerr{position:fixed;left:0;right:0;bottom:0;background:#5a1f1c;color:#ffd9d5;font:11px/1.4 Consolas,monospace;white-space:pre-wrap;padding:4px;display:none;z-index:9}
+</style>
+</head>
+<body>
+<div id="qa-root"></div>
+<div id="qaerr"></div>
+<script>
+/* 用桩件把 CEP 面板搬进普通浏览器：只验证 DOM/交互，不发网络请求。
+   真正联网、ExtendScript 回填仍需在 Photoshop 里验。
+   面板结构直接取 index.html，避免 QA 页和真实面板各写一份。 */
+window.__qaErrors = [];
+window.onerror = function (m, s, l, c) {
+  window.__qaErrors.push(String(m) + ' @' + l + ':' + c);
+  var box = document.getElementById('qaerr');
+  if (box) { box.style.display = 'block'; box.textContent = window.__qaErrors.join('\n'); }
+};
+
+window.require = function (name) {
+  if (name === 'fs') return {
+    appendFileSync: function () { },
+    statSync: function (p) { return { size: /\.(png|jpe?g|webp)$/i.test(String(p)) ? 123456 : 0, mtimeMs: 0 }; },
+    existsSync: function () { return false; }, readFileSync: function () { return ''; },
+    writeFileSync: function () { }, unlinkSync: function () { }, readdirSync: function () { return []; }
+  };
+  if (name === 'path') return { join: function () { return Array.prototype.join.call(arguments, '/'); } };
+  if (name === 'os') return { tmpdir: function () { return 'C:/tmp'; } };
+  if (name === 'buffer') return { Buffer: {
+    from: function (x, enc) {
+      var str = String(x);
+      return {
+        length: enc === 'base64' ? Math.floor(str.length * 0.75) : str.length,
+        toString: function () { return str; }
+      };
+    },
+    concat: function (chunks) { return { toString: function () { return chunks.join(''); } }; }
+  } };
+  if (name === 'https' || name === 'http') return {
+    request: function (opts, cb) {
+      var body = '';
+      var req = {
+        setTimeout: function () { },
+        on: function () { },
+        write: function (b) { body += String(b && b.toString ? b.toString() : b); },
+        end: function () {
+          window.__qaLastBody = body;
+          var res = {
+            statusCode: window.__qaStatus || 200,
+            on: function (ev, fn) {
+              if (ev === 'data') setTimeout(function () {
+                fn(window.__qaReplies && window.__qaReplies.length
+                  ? window.__qaReplies.shift() : (window.__qaReply || ''));
+              }, 0);
+              if (ev === 'end') setTimeout(fn, 5);
+            }
+          };
+          setTimeout(function () { cb(res); }, 0);
+        }
+      };
+      return req;
+    },
+    get: function () { return { on: function () { } }; }
+  };
+  if (name === 'tls') return { connect: function () { return { on: function () { }, write: function () { } }; } };
+  if (name === 'child_process') return { spawn: function () { return { on: function () { }, kill: function () { } }; } };
+  return {};
+};
+
+window.__qaHost = function (js) {
+  js = String(js);
+  if (js === 'typeof getInfo') return 'function';
+  if (js === 'getInfo()') return JSON.stringify({
+    doc: 1, docId: 11, w: 1600, h: 2000,
+    sel: { x: 100, y: 120, w: 600, h: 800 },
+    layerBox: { x: 80, y: 60, w: 1200, h: 1600 },
+    layerId: 3
+  });
+  if (js === 'tempDir()') return 'C:/tmp/snb-qa';
+  if (js.indexOf('placeImage(') === 0) {
+    window.__qaLastPlace = js;
+    return JSON.stringify({ ok: 1, layer: '纠错版', w: 100, h: 100, masked: 0, textured: 0 });
+  }
+  if (js.indexOf('placeSplitLayers(') === 0) {
+    window.__qaLastSplit = js;
+    return JSON.stringify({ ok: 1, n: 4, group: '拆分 · 底图' });
+  }
+  if (js.indexOf('exportRef(') === 0) return JSON.stringify({
+    ok: 1, path: 'C:/tmp/snb-qa/ref.png', w: 600, h: 800,
+    x: 100, y: 120, rw: 600, rh: 800, layerOnly: true, layerId: 3
+  });
+  return '';
+};
+
+// 测试用：让面板里的 new Image() 加载一张 400×400 的假图（file:// 在浏览器里被拦）
+var __RealImage = window.Image;
+window.Image = function () {
+  if (!window.__qaImgData) return new __RealImage();
+  var img = new __RealImage();
+  var d = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+  Object.defineProperty(img, 'src', {
+    get: function () { return d.get.call(img); },
+    set: function () { d.set.call(img, window.__qaImgData); }
+  });
+  return img;
+};
+(function () {
+  var c = document.createElement('canvas');
+  c.width = 400; c.height = 400;
+  var g = c.getContext('2d');
+  g.fillStyle = '#eeeeee'; g.fillRect(0, 0, 400, 400);
+  g.fillStyle = '#cc3333'; g.fillRect(100, 100, 200, 200);
+  window.__qaImgData = c.toDataURL('image/png');
+})();
+
+window.cep = {
+  fs: {
+    showOpenDialog: function () {
+      return { err: 0, data: window.__qaPick || [] };
+    }
+  }
+};
+
+window.__adobe_cep__ = {
+  evalScript: function (js, cb) { setTimeout(function () { cb(window.__qaHost(js)); }, 0); },
+  getSystemPath: function () { return 'C:/fake/extension'; }
+};
+
+function qaLoadScript(src) {
+  return new Promise(function (res, rej) {
+    var s = document.createElement('script');
+    s.src = src;
+    s.onload = res;
+    s.onerror = function () { rej(new Error('加载失败 ' + src)); };
+    document.body.appendChild(s);
+  });
+}
+
+fetch('/com.sensenova.ps.bridge/index.html').then(function (r) { return r.text(); }).then(function (html) {
+  var doc = new DOMParser().parseFromString(html, 'text/html');
+  var root = document.getElementById('qa-root');
+  root.innerHTML = doc.body.innerHTML;
+  // index.html 自带的 script 不在这里执行，按顺序手动加载
+  Array.prototype.forEach.call(root.querySelectorAll('script'), function (s) { s.remove(); });
+  var v = '?qa=' + Date.now();
+  return qaLoadScript('styles/catalog-styles.js' + v).then(function () { return qaLoadScript('panel.js' + v); });
+}).then(function () {
+  window.__qaReady = true;
+}).catch(function (e) {
+  window.__qaErrors.push(e.message);
+  window.__qaReady = 'error';
+});
+</script>
+</body>
+</html>

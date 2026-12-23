@@ -427,3 +427,47 @@ function placeImage(path, x, y, w, h, stretch, feather, matchTexture, aboveLayer
         }
     });
 }
+
+/* 把面板生成的透明 PNG 逐层放回文档，按名字归组、缩放到目标矩形。
+   itemsJson: '[{"path":"...","x":0,"y":0,"w":100,"h":100,"name":"标题"}]' */
+function placeSplitLayers(itemsJson) {
+    return _wrap(function () {
+        if (!app.documents.length) return '{"ok":0,"msg":"没有打开的文档"}';
+        var doc = app.activeDocument;
+        var payload = null;
+        try { payload = eval('(' + itemsJson + ')'); } catch (e0) { payload = null; }
+        var items = payload && payload.items ? payload.items : payload;
+        if (!items || !items.length) return '{"ok":0,"msg":"没有可放置的图层"}';
+        var hideSrc = !!(payload && payload.hideSrc);
+
+        var srcLayer = doc.activeLayer;
+        var made = [], i, it, f, d, l, b, cw, chh, b2;
+        for (i = 0; i < items.length && i < 8; i++) {
+            it = items[i];
+            f = new File(it.path);
+            if (!f.exists) continue;
+            d = app.open(f);
+            l = d.activeLayer.duplicate(doc);
+            d.close(SaveOptions.DONOTSAVECHANGES);
+            doc.activeLayer = l;
+            l.name = String(it.name || ('层 ' + (i + 1)));
+            b = l.bounds;
+            cw = b[2].as('px') - b[0].as('px');
+            chh = b[3].as('px') - b[1].as('px');
+            if (cw > 1 && chh > 1) {
+                l.resize(it.w / cw * 100, it.h / chh * 100, AnchorPosition.TOPLEFT);
+                b2 = l.bounds;
+                l.translate(it.x - b2[0].as('px'), it.y - b2[1].as('px'));
+            }
+            made.push(l);
+        }
+        if (!made.length) return '{"ok":0,"msg":"没有成功放置的图层"}';
+
+        var grp = doc.layerSets.add();
+        grp.name = '拆分 · ' + srcLayer.name;
+        for (i = 0; i < made.length; i++) made[i].move(grp, ElementPlacement.INSIDE);
+        if (hideSrc) { try { srcLayer.visible = false; } catch (eV) { } }
+
+        return _json({ ok: 1, n: made.length, group: grp.name });
+    });
+}

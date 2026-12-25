@@ -1871,11 +1871,11 @@
     '只输出一个 JSON 数组，不要解释、不要 Markdown 代码块。每项字段：',
     '{"name":"中文层名不超过8字","kind":"scene|object|logo|text","box":[x,y,w,h],"en":"英文简短名词短语，供图像编辑模型理解这一层是什么","text":"若是文字层写出准确内容，否则空字符串","color":"文字颜色十六进制如 #FFFFFF","style":"文字风格如 bold_italic / bold / regular"}',
     'kind=text 的层会由 Photoshop 直接建立可编辑文字图层，所以 text 必填、多行用 \\n 换行、同行多列用多个空格分隔；color 和 style 也必填。',
-    '纯图标、装饰线条、分隔线不是文字，请标为 decoration，不要标成 text。',
+    '纯图标、装饰线条、分隔竖线不是文字，必须单独列为 kind:"decoration" 的叠加层（en 写清图标内容），不要标成 text，也不要和文字合并；漏列会被场景底重建抹掉。',
     'box 是归一化坐标 0–1（小数，例如 [0.58,0.25,0.39,0.70]），x/y 是左上角、w/h 是宽高；不要用 0–1000 或像素值。',
     'box 宁可略大不要漏边，各叠加层的 box 之间尽量不要重叠。',
     '规则：第一项必须是 {"name":"场景底","kind":"scene","box":[0,0,1,1],"en":"","text":""}。',
-    '后面只列最可能后期叠加的 1-5 个元素：真实商品（瓶/盒/袋）、品牌 logo、文案、图标。',
+    '后面只列最可能后期叠加的 1-7 个元素：真实商品（瓶/盒/袋）、品牌 logo、各处独立文案（包括底部系列署名）、图标/分隔线。',
     '场景里的立体字母、墙面、光束、地面反射、冰块、阴影属于场景底，绝对不要列为叠加层。',
     '拿不准是不是后期叠加的元素，宁可不列。按从底到顶排序。'
   ].join(String.fromCharCode(10));
@@ -1894,7 +1894,7 @@
       var sb = (arr[s0] || {}).box || [];
       for (var s1 = 0; s1 < sb.length; s1++) if (Number(sb[s1]) > 1.5) scale = 1000;
     }
-    for (var i = 0; i < arr.length && out.length < 8; i++) {
+    for (var i = 0; i < arr.length && out.length < 12; i++) {
       var it = arr[i] || {};
       if (String(it.kind || '') === 'scene') continue;
       var bx = it.box || it.bbox || [];
@@ -1903,7 +1903,7 @@
       var y = Math.max(0, Math.min(1, Number(bx[1]) / scale));
       var w = Math.max(0, Math.min(1, Number(bx[2]) / scale));
       var h = Math.max(0, Math.min(1, Number(bx[3]) / scale));
-      if (!(w > 0.02 && h > 0.02)) continue;
+      if (!(w > 0.005 && h > 0.005)) continue;
       if (x + w > 1) w = 1 - x;
       if (y + h > 1) h = 1 - y;
       var kind = String(it.kind || 'object');
@@ -1937,7 +1937,7 @@
     var what = en.length ? en.join(', ') : 'the product, logo and text overlays';
     return 'Edit this image by removing ONLY these later-added overlay elements: ' + what + '. ' +
       'KEEP EVERYTHING ELSE EXACTLY AS IS: the entire AI-generated scene including the background, ' +
-      'giant or 3D letters, walls, light beams, floor reflections, decorative objects and shadows. ' +
+      'giant or 3D letters, walls, light beams, floor reflections, scene decorative objects and shadows. ' +
       'Seamlessly inpaint and complete any parts of the scene that were hidden behind the removed elements, ' +
       'matching the original perspective, lighting and texture. ' +
       'No removed overlay objects, no added text, no watermark.';
@@ -2249,6 +2249,14 @@
       } else if (byPlan[j]) {
         if (p.kind === 'object') nm += '（请替换实拍图）';
         byPlan[j].name = nm;
+        byPlan[j].psMask = true;
+        byPlan[j].kind = p.kind;
+        byPlan[j].box = [
+          ref.x + p.box[0] * ref.rw,
+          ref.y + p.box[1] * ref.rh,
+          p.box[2] * ref.rw,
+          p.box[3] * ref.rh
+        ];
         out.push(byPlan[j]);
       }
     }
@@ -2357,9 +2365,11 @@
         hideSrc: (plan[0] && (plan[0].kind === 'background' || plan[0].kind === 'scene') &&
           items.length && items[0].alpha === false) ? 1 : 0
       };
-      var raw = await hostEval('placeSplitLayers(' + JSON.stringify(JSON.stringify(payload)) + ')', 120000);
+      var raw = await hostEval('placeSplitLayers(' + JSON.stringify(JSON.stringify(payload)) + ')', 180000);
       var r = parse(raw);
       if (!r || !r.ok) throw new Error('放置图层失败：' + String(raw).slice(0, 120));
+      if (r.ai) logLine('ps ai ' + r.ai);
+      if (r.warns) logLine('split warn ' + r.warns);
       $('splitState').textContent = r.n + ' 层';
       logLine('split ok ' + r.n + ' layers in ' + r.group);
       setStatus('已拆成 ' + r.n + ' 层（' + matted + ' 层透明底）· 组「' + r.group + '」', 'ok');

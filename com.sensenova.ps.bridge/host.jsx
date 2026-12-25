@@ -1,4 +1,4 @@
-﻿#target photoshop
+#target photoshop
 /* ============================================================
    日日新 · 生图回填 —— Photoshop host script
    所有函数返回字符串（JSON 或状态码），供面板 evalScript 调用
@@ -434,7 +434,11 @@ function makeSplitTextLayer(doc, it) {
     tl.kind = LayerKind.TEXT;
     tl.name = String(it.name || '文字');
     var ti = tl.textItem;
-    ti.contents = String(it.text || '').replace(/\|/g, '\r').replace(/\\n/g, '\r');
+    // JSON 解析后可能是真实换行符 \n（PS 会渲染成 □），也可能是字面 \n，统一转 PS 的 \r
+    ti.contents = String(it.text || '')
+        .replace(/\\r\\n/g, '\r').replace(/\\n/g, '\r').replace(/\\r/g, '\r')
+        .replace(/\r\n/g, '\r').replace(/\n/g, '\r').replace(/\|/g, '\r')
+        .replace(/\r{2,}/g, '\r');
     var st = String(it.style || '').toLowerCase();
     var fonts = (st.indexOf('italic') >= 0)
         ? ['Arial-BoldItalicMT', 'Arial-ItalicMT', 'AdobeHeitiStd-Regular']
@@ -473,9 +477,101 @@ function makeSplitTextLayer(doc, it) {
     return tl;
 }
 
+/* ===== splitAdapter：Photoshop 原生 AI 主体分割（PHXS 23.5.0 实测）=====
+   实测可用：autoCutout、Object Selection(set+rectangle+deepSelect+objectSelectionMode:0)
+   实测不可用：selectSubject、refineSelectionEdge（清空选区）、make mask
+   两个必须补偿的坑：
+   1) Object Selection 的 box 只是提示框，选区会溢出，须与规划 box 求交；
+   2) paste() 会把内容居中放置，须按源选区 bounds 左上角 translate 补偿。 */
+function psAISelPixels(doc) {
+    var b;
+    try { b = doc.selection.bounds; } catch (e) { return 0; }
+    var W = doc.width.as('px'), H = doc.height.as('px');
+    var ch = doc.channels.add();
+    var px = 0;
+    try { doc.selection.store(ch); px = ch.histogram[255]; } catch (e2) { }
+    try { ch.remove(); } catch (e3) { }
+    return px;
+}
+
+function psAIIntersectBox(doc, box, padPct) {
+    var W = doc.width.as('px'), H = doc.height.as('px');
+    var pad = padPct * Math.max(box[2], box[3]);
+    var x0 = Math.max(0, box[0] - pad), y0 = Math.max(0, box[1] - pad);
+    var x1 = Math.min(W, box[0] + box[2] + pad), y1 = Math.min(H, box[1] + box[3] + pad);
+    if (x1 - x0 < 2 || y1 - y0 < 2) return;
+    doc.selection.select([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], SelectionType.INTERSECT, 0, false);
+}
+
+function psAITrySelect(doc, mode, box) {
+    try { doc.selection.deselect(); } catch (e) { }
+    var W = doc.width.as('px'), H = doc.height.as('px');
+    if (mode === 'objectSelection') {
+        var d = new ActionDescriptor();
+        var r = new ActionReference();
+        r.putProperty(stringIDToTypeID('channel'), stringIDToTypeID('selection'));
+        d.putReference(stringIDToTypeID('null'), r);
+        var s = new ActionDescriptor();
+        var pad = 0.06 * Math.max(box[2], box[3]);
+        s.putUnitDouble(stringIDToTypeID('top'), stringIDToTypeID('pixelsUnit'), Math.max(0, box[1] - pad));
+        s.putUnitDouble(stringIDToTypeID('left'), stringIDToTypeID('pixelsUnit'), Math.max(0, box[0] - pad));
+        s.putUnitDouble(stringIDToTypeID('bottom'), stringIDToTypeID('pixelsUnit'), Math.min(H, box[1] + box[3] + pad));
+        s.putUnitDouble(stringIDToTypeID('right'), stringIDToTypeID('pixelsUnit'), Math.min(W, box[0] + box[2] + pad));
+        d.putObject(stringIDToTypeID('to'), stringIDToTypeID('rectangle'), s);
+        d.putBoolean(stringIDToTypeID('deepSelect'), true);
+        d.putInteger(stringIDToTypeID('objectSelectionMode'), 0);
+        d.putBoolean(stringIDToTypeID('magicLassoAutoEnhance'), true);
+        d.putBoolean(stringIDToTypeID('smartSubtract'), true);
+        executeAction(stringIDToTypeID('set'), d, DialogModes.NO);
+    } else {
+        executeAction(stringIDToTypeID('autoCutout'), undefined, DialogModes.NO);
+    }
+    var total = W * H;
+    var before = psAISelPixels(doc);
+    if (before < 32 || before > total * 0.96) return 0;
+    psAIIntersectBox(doc, box, 0.02);
+    var after = psAISelPixels(doc);
+    if (after < 32 || after > total * 0.96) return 0;
+    return after;
+}
+
+function psAIExtract(doc, srcLayer, it, idx) {
+    var box = it.box, mode = null, px = 0;
+    var order = ['objectSelection', 'autoCutout'];
+    for (var m = 0; m < order.length; m++) {
+        try {
+            px = psAITrySelect(doc, order[m], box);
+            if (px >= 32) { mode = order[m]; break; }
+        } catch (eM) { }
+    }
+    if (!mode) return { ok: false, err: 'PS AI 无有效选区' };
+    var sb = doc.selection.bounds;
+    var sx = sb[0].as('px'), sy = sb[1].as('px');
+    doc.activeLayer = srcLayer;
+    doc.selection.copy();
+    var W = doc.width.as('px'), H = doc.height.as('px');
+    var out = app.documents.add(W, H, doc.resolution, 'PS_AI_Extract_' + idx, NewDocumentMode.RGB, DocumentFill.TRANSPARENT);
+    try {
+        app.activeDocument = out;
+        out.paste();
+        var pl = out.activeLayer;
+        var pb = pl.bounds;
+        var dx = sx - pb[0].as('px'), dy = sy - pb[1].as('px');
+        if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) pl.translate(UnitValue(dx, 'px'), UnitValue(dy, 'px'));
+        var fp = new File(Folder.temp + '/SenseNovaBridge/psai_' + Date.now() + '_' + idx + '.png');
+        out.saveAs(fp, new PNGSaveOptions(), true, Extension.LOWERCASE);
+        return { ok: true, mode: mode, path: fp.fsName, px: px };
+    } finally {
+        try { out.close(SaveOptions.DONOTSAVECHANGES); } catch (eC) { }
+        try { app.activeDocument = doc; } catch (eA) { }
+        try { doc.selection.deselect(); } catch (eD) { }
+    }
+}
+
 /* 把面板生成的透明 PNG 逐层放回文档，按名字归组、缩放到目标矩形。
    itemsJson: '[{"path":"...","x":0,"y":0,"w":100,"h":100,"name":"标题"}]'
-   textLayer:true 的项改为直接建立可编辑文字图层。 */
+   textLayer:true 的项改为直接建立可编辑文字图层；
+   psMask:true 的项优先走 PS 原生 AI 分割，失败自动回退原 PNG。 */
 function placeSplitLayers(itemsJson) {
     return _wrap(function () {
         if (!app.documents.length) return '{"ok":0,"msg":"没有打开的文档"}';
@@ -488,10 +584,29 @@ function placeSplitLayers(itemsJson) {
 
         var srcLayer = doc.activeLayer;
         var made = [], i, it, f, d, l, b, cw, chh, b2;
-        for (i = 0; i < items.length && i < 8; i++) {
+        var aiLog = [], warns = [];
+        // 先跑 splitAdapter：PS 原生 AI 分割，失败保留原 PNG 由洪水填充兜底
+        for (i = 0; i < items.length && i < 12; i++) {
+            it = items[i];
+            if (!it.psMask || it.textLayer || !it.box) continue;
+            try {
+                var aiRes = psAIExtract(doc, srcLayer, it, i);
+                if (aiRes.ok) {
+                    it.path = aiRes.path;
+                    it.psAligned = true;   // 已是文档坐标全画布对齐，主循环不得再缩放/平移
+                    aiLog.push(it.name + ':' + aiRes.mode);
+                } else {
+                    warns.push(it.name + ' 回退洪水填充（' + aiRes.err + '）');
+                }
+            } catch (eAI) {
+                warns.push(it.name + ' PS AI 失败回退（' + eAI.message + '）');
+            }
+        }
+        for (i = 0; i < items.length && i < 12; i++) {
             it = items[i];
             if (it.textLayer) {
-                try { made.push(makeSplitTextLayer(doc, it)); } catch (eT) { }
+                try { made.push(makeSplitTextLayer(doc, it)); }
+                catch (eT) { warns.push('文字层「' + it.name + '」创建失败: ' + eT.message); }
                 continue;
             }
             f = new File(it.path);
@@ -501,6 +616,7 @@ function placeSplitLayers(itemsJson) {
             d.close(SaveOptions.DONOTSAVECHANGES);
             doc.activeLayer = l;
             l.name = String(it.name || ('层 ' + (i + 1)));
+            if (it.psAligned) { made.push(l); continue; }
             b = l.bounds;
             cw = b[2].as('px') - b[0].as('px');
             chh = b[3].as('px') - b[1].as('px');
@@ -518,6 +634,7 @@ function placeSplitLayers(itemsJson) {
         for (i = 0; i < made.length; i++) made[i].move(grp, ElementPlacement.INSIDE);
         if (hideSrc) { try { srcLayer.visible = false; } catch (eV) { } }
 
-        return _json({ ok: 1, n: made.length, group: grp.name });
+        return _json({ ok: 1, n: made.length, group: grp.name,
+            ai: aiLog.join(' | '), warns: warns.join(' | ') });
     });
 }

@@ -428,8 +428,54 @@ function placeImage(path, x, y, w, h, stretch, feather, matchTexture, aboveLayer
     });
 }
 
+/* 按规划框建立真正的 Photoshop 文字图层，并校准字号/位置贴合目标矩形 */
+function makeSplitTextLayer(doc, it) {
+    var tl = doc.artLayers.add();
+    tl.kind = LayerKind.TEXT;
+    tl.name = String(it.name || '文字');
+    var ti = tl.textItem;
+    ti.contents = String(it.text || '').replace(/\|/g, '\r').replace(/\\n/g, '\r');
+    var st = String(it.style || '').toLowerCase();
+    var fonts = (st.indexOf('italic') >= 0)
+        ? ['Arial-BoldItalicMT', 'Arial-ItalicMT', 'AdobeHeitiStd-Regular']
+        : ((st.indexOf('bold') >= 0)
+            ? ['Arial-BoldMT', 'MicrosoftYaHei-Bold', 'AdobeHeitiStd-Regular']
+            : ['ArialMT', 'MicrosoftYaHei', 'AdobeHeitiStd-Regular']);
+    for (var fi = 0; fi < fonts.length; fi++) {
+        try { ti.font = fonts[fi]; break; } catch (eF) { }
+    }
+    try {
+        var hex = String(it.color || '#FFFFFF').replace(/#/g, '');
+        if (hex.length === 3) hex = hex.charAt(0) + hex.charAt(0) + hex.charAt(1) + hex.charAt(1) + hex.charAt(2) + hex.charAt(2);
+        if (hex.length === 6) {
+            var col = new SolidColor();
+            col.rgb.red = parseInt(hex.substr(0, 2), 16);
+            col.rgb.green = parseInt(hex.substr(2, 2), 16);
+            col.rgb.blue = parseInt(hex.substr(4, 2), 16);
+            ti.color = col;
+        }
+    } catch (eC) { }
+    function pxOf(v) { return (v && v.as) ? v.as('px') : Number(v); }
+    ti.size = UnitValue(Math.max(6, it.h * 0.8), 'px');
+    ti.position = [it.x, it.y + it.h * 0.8];
+    for (var pass = 0; pass < 3; pass++) {
+        var b = tl.bounds;
+        var cw = pxOf(b[2]) - pxOf(b[0]);
+        var chh = pxOf(b[3]) - pxOf(b[1]);
+        if (cw < 1 || chh < 1) break;
+        var s = Math.min(it.w / cw, it.h / chh);
+        if (s < 0.05 || s > 20) break;
+        ti.size = UnitValue(Math.max(4, pxOf(ti.size) * s), 'px');
+        var b2 = tl.bounds;
+        var p0 = pxOf(ti.position[0]), p1 = pxOf(ti.position[1]);
+        ti.position = [p0 + (it.x - pxOf(b2[0])), p1 + (it.y + it.h - pxOf(b2[3]))];
+    }
+    return tl;
+}
+
 /* 把面板生成的透明 PNG 逐层放回文档，按名字归组、缩放到目标矩形。
-   itemsJson: '[{"path":"...","x":0,"y":0,"w":100,"h":100,"name":"标题"}]' */
+   itemsJson: '[{"path":"...","x":0,"y":0,"w":100,"h":100,"name":"标题"}]'
+   textLayer:true 的项改为直接建立可编辑文字图层。 */
 function placeSplitLayers(itemsJson) {
     return _wrap(function () {
         if (!app.documents.length) return '{"ok":0,"msg":"没有打开的文档"}';
@@ -444,6 +490,10 @@ function placeSplitLayers(itemsJson) {
         var made = [], i, it, f, d, l, b, cw, chh, b2;
         for (i = 0; i < items.length && i < 8; i++) {
             it = items[i];
+            if (it.textLayer) {
+                try { made.push(makeSplitTextLayer(doc, it)); } catch (eT) { }
+                continue;
+            }
             f = new File(it.path);
             if (!f.exists) continue;
             d = app.open(f);

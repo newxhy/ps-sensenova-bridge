@@ -16,6 +16,7 @@
 
   var API_HOST = 'token.sensenova.cn';
   var MODEL = 'sensenova-u1.6-lite';
+  var PLAN_MODEL = 'sensenova-6.9-flash';   // 拆层规划专用：关思考后实测稳定输出 JSON 数组
   var POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
   var EXT = '';
   var KEY_STORE = 'snb_key';
@@ -1616,29 +1617,60 @@
   }
 
   // 统一走 /v1/chat/completions：
+  // - 默认关闭思考（reasoning_effort=none）：思考 token 与正文共享 max_tokens 配额，
+  //   不关会导致 reasoning 吃光预算、content 为 0 字符且 finish_reason=length
+  // - 网关不认 reasoning_effort 时回退 thinking.type=disabled，再不认就去掉
   // - 网关不认 max_completion_tokens 时去掉重试
-  // - finish_reason=length（被截断）时把预算翻倍再要一次
-  async function chatCall(messages, maxTokens) {
-    var body = { model: VISION_MODEL, messages: messages };
+  // - finish_reason=length（被截断）时把预算递增再要，最多补 2 次
+  // - 不要传 response_format=json_object：实测会把顶层 JSON 数组压成单个对象
+  async function chatCall(messages, maxTokens, opts) {
+    opts = opts || {};
+    var body = { model: opts.model || VISION_MODEL, messages: messages };
     var useMax = false;
     if (maxTokens) { body.max_completion_tokens = maxTokens; useMax = true; }
-    var res;
-    try {
-      res = await apiPostPath('/v1/chat/completions', body);
-    } catch (e) {
-      if (!/max_completion_tokens|unknown|unsupported|invalid/i.test(e.message || '')) throw e;
-      delete body.max_completion_tokens;
-      useMax = false;
-      res = await apiPostPath('/v1/chat/completions', body);
+    if (opts.noThink !== false) body.reasoning_effort = 'none';
+    async function postOnce() {
+      try {
+        return await apiPostPath('/v1/chat/completions', body);
+      } catch (e) {
+        var m = e.message || '';
+        if (/reasoning_effort/i.test(m) && body.reasoning_effort) {
+          delete body.reasoning_effort;
+          body.thinking = { type: 'disabled' };
+          return await apiPostPath('/v1/chat/completions', body);
+        }
+        if (/thinking/i.test(m) && body.thinking) {
+          delete body.thinking;
+          return await apiPostPath('/v1/chat/completions', body);
+        }
+        if (/max_completion_tokens|unknown|unsupported|invalid/i.test(m) && useMax) {
+          delete body.max_completion_tokens;
+          useMax = false;
+          return await apiPostPath('/v1/chat/completions', body);
+        }
+        throw e;
+      }
     }
+    var res = await postOnce();
+    var lastRes = res;
     var text = cleanRev(chatText(res));
     var fin = finishReason(res);
-    if (fin === 'length' && useMax) {
-      logLine('chat truncated ' + text.length + ' chars, retry ' + (maxTokens * 2));
-      body.max_completion_tokens = maxTokens * 2;
-      var res2 = await apiPostPath('/v1/chat/completions', body);
+    var tries = 0;
+    while (fin === 'length' && useMax && tries < 2) {
+      tries++;
+      logLine('chat truncated ' + text.length + ' chars, retry ' + (maxTokens * (tries + 1)) +
+        (opts.tag ? ' [' + opts.tag + ']' : ''));
+      body.max_completion_tokens = maxTokens * (tries + 1);
+      var res2 = await postOnce();
+      lastRes = res2;
       var t2 = cleanRev(chatText(res2));
-      if (t2.length > text.length) { text = t2; fin = finishReason(res2); }
+      if (t2.length > text.length) text = t2;
+      fin = finishReason(res2);
+    }
+    if (opts.tag) {
+      var u = lastRes && lastRes.usage;
+      var rt = u && u.completion_tokens_details ? u.completion_tokens_details.reasoning_tokens : 0;
+      logLine('chat ' + opts.tag + ' ' + body.model + ' fin=' + fin + ' len=' + text.length + ' rtok=' + rt);
     }
     return { text: text, fin: fin };
   }
@@ -1820,6 +1852,97 @@
     return out.length ? out : null;
   }
 
+  function planFailReason(text) {
+    var t = String(text || '').trim();
+    if (!t) return '正文为空';
+    var a = t.indexOf('['), b = t.lastIndexOf(']');
+    if (a < 0 || b <= a) return '无 JSON 数组';
+    try {
+      var arr = JSON.parse(t.slice(a, b + 1));
+      if (!arr || !arr.length) return '数组为空';
+    } catch (e) { return 'JSON 解析失败'; }
+    return '缺少合法 box';
+  }
+
+  // AI 重构拆层：不按视觉元素硬拆，而是逆向还原「AI 先生成场景底、再叠商品/文字」的步骤
+  var REBUILD_SYSTEM = [
+    '你是电商海报逆向分层师。这类海报通常是 AI 先生成一整块场景底图（背景、立体字、光影、地面反射、装饰物都在同一张场景里），再后期叠加商品、品牌 logo、文案。',
+    '你的任务是识别「后期叠加层」，不要把所有视觉元素都拆成层。',
+    '只输出一个 JSON 数组，不要解释、不要 Markdown 代码块。每项字段：',
+    '{"name":"中文层名不超过8字","kind":"scene|object|logo|text","box":[x,y,w,h],"en":"英文简短名词短语，供图像编辑模型理解这一层是什么","text":"若是文字层写出准确内容，否则空字符串","color":"文字颜色十六进制如 #FFFFFF","style":"文字风格如 bold_italic / bold / regular"}',
+    'kind=text 的层会由 Photoshop 直接建立可编辑文字图层，所以 text 必填、多行用 \\n 换行、同行多列用多个空格分隔；color 和 style 也必填。',
+    '纯图标、装饰线条、分隔线不是文字，请标为 decoration，不要标成 text。',
+    'box 是归一化坐标 0–1（小数，例如 [0.58,0.25,0.39,0.70]），x/y 是左上角、w/h 是宽高；不要用 0–1000 或像素值。',
+    'box 宁可略大不要漏边，各叠加层的 box 之间尽量不要重叠。',
+    '规则：第一项必须是 {"name":"场景底","kind":"scene","box":[0,0,1,1],"en":"","text":""}。',
+    '后面只列最可能后期叠加的 1-5 个元素：真实商品（瓶/盒/袋）、品牌 logo、文案、图标。',
+    '场景里的立体字母、墙面、光束、地面反射、冰块、阴影属于场景底，绝对不要列为叠加层。',
+    '拿不准是不是后期叠加的元素，宁可不列。按从底到顶排序。'
+  ].join(String.fromCharCode(10));
+
+  function parseRebuildPlan(text) {
+    var t = String(text || '').replace(/^```[a-zA-Z]*\s*/, '').replace(/```\s*$/, '');
+    var a = t.indexOf('['), b = t.lastIndexOf(']');
+    if (a < 0 || b <= a) return null;
+    var arr;
+    try { arr = JSON.parse(t.slice(a, b + 1)); } catch (e) { return null; }
+    if (!arr || !arr.length) return null;
+    var out = [{ name: '场景底', kind: 'scene', box: [0, 0, 1, 1], en: '', text: '', color: '#FFFFFF', style: 'regular' }];
+    // 兼容模型偶尔吐 0–1000 千分比坐标
+    var scale = 1;
+    for (var s0 = 0; s0 < arr.length; s0++) {
+      var sb = (arr[s0] || {}).box || [];
+      for (var s1 = 0; s1 < sb.length; s1++) if (Number(sb[s1]) > 1.5) scale = 1000;
+    }
+    for (var i = 0; i < arr.length && out.length < 8; i++) {
+      var it = arr[i] || {};
+      if (String(it.kind || '') === 'scene') continue;
+      var bx = it.box || it.bbox || [];
+      if (bx.length !== 4) continue;
+      var x = Math.max(0, Math.min(1, Number(bx[0]) / scale));
+      var y = Math.max(0, Math.min(1, Number(bx[1]) / scale));
+      var w = Math.max(0, Math.min(1, Number(bx[2]) / scale));
+      var h = Math.max(0, Math.min(1, Number(bx[3]) / scale));
+      if (!(w > 0.02 && h > 0.02)) continue;
+      if (x + w > 1) w = 1 - x;
+      if (y + h > 1) h = 1 - y;
+      var kind = String(it.kind || 'object');
+      var text = String(it.text || '').slice(0, 120);
+      if (kind === 'text' && !text) kind = 'decoration';   // 没文字的图标/线条降级为像素提取
+      out.push({
+        name: String(it.name || ('叠加' + out.length)).slice(0, 16),
+        kind: kind,
+        box: [x, y, w, h],
+        en: String(it.en || '').slice(0, 160),
+        text: text,
+        color: String(it.color || '#FFFFFF').slice(0, 16),
+        style: String(it.style || 'bold').slice(0, 32)
+      });
+    }
+    return out.length > 1 ? out : null;
+  }
+
+  // 出图尺寸必须 32 的倍数、512..4096、长宽比<=3:1
+  function legalApiSize(w, h) {
+    var cw = Math.max(512, Math.min(4096, Math.round(w / 32) * 32));
+    var ch = Math.max(512, Math.min(4096, Math.round(h / 32) * 32));
+    if (cw / ch > 3) cw = ch * 3;
+    if (ch / cw > 3) ch = cw * 3;
+    return cw + 'x' + ch;
+  }
+
+  function buildRemovePrompt(plan) {
+    var en = [];
+    for (var i = 1; i < plan.length; i++) if (plan[i].en) en.push(plan[i].en);
+    var what = en.length ? en.join(', ') : 'the product, logo and text overlays';
+    return 'Edit this image by removing ONLY these later-added overlay elements: ' + what + '. ' +
+      'KEEP EVERYTHING ELSE EXACTLY AS IS: the entire AI-generated scene including the background, ' +
+      'giant or 3D letters, walls, light beams, floor reflections, decorative objects and shadows. ' +
+      'Seamlessly inpaint and complete any parts of the scene that were hidden behind the removed elements, ' +
+      'matching the original perspective, lighting and texture. ' +
+      'No removed overlay objects, no added text, no watermark.';
+  }
+
   function loadImageEl(path) {
     return new Promise(function (resolve) {
       try {
@@ -1842,7 +1965,7 @@
     try { src = ctx.getImageData(0, 0, iw, ih); } catch (e) { return []; }
     var d = src.data, n = iw * ih;
 
-    // 边框主色（中位数）
+    // 边框主色统计：中位数 + 色差离散度 MAD（决定自适应容差）
     var rs = [], gs = [], bs = [];
     var st = Math.max(1, Math.floor(Math.min(iw, ih) / 200));
     function addEdge(x, y) {
@@ -1853,33 +1976,85 @@
     for (var y = 0; y < ih; y += st) { addEdge(0, y); addEdge(iw - 1, y); }
     function med(arr) { arr.sort(function (a, b) { return a - b; }); return arr[arr.length >> 1]; }
     var br = med(rs), bgc = med(gs), bb = med(bs);
-
-    // 背景：从边框出发的洪水填充（容差 16）
-    var tol = 16, tol2 = tol * tol * 3;
-    var bgMask = new Uint8Array(n);
-    var stack = [];
-    for (var sx = 0; sx < iw; sx++) { stack.push(sx); stack.push((ih - 1) * iw + sx); }
-    for (var sy = 0; sy < ih; sy++) { stack.push(sy * iw); stack.push(sy * iw + iw - 1); }
-    while (stack.length) {
-      var q = stack.pop();
-      if (bgMask[q]) continue;
-      var j = q * 4;
-      var dr = d[j] - br, dg = d[j + 1] - bgc, db = d[j + 2] - bb;
-      if (dr * dr + dg * dg + db * db > tol2) continue;
-      bgMask[q] = 1;
-      var qx = q % iw, qy = (q - qx) / iw;
-      if (qx > 0) stack.push(q - 1);
-      if (qx < iw - 1) stack.push(q + 1);
-      if (qy > 0) stack.push(q - iw);
-      if (qy < ih - 1) stack.push(q + iw);
+    var devs = [];
+    for (var e = 0; e < rs.length; e++) {
+      var dr0 = rs[e] - br, dg0 = gs[e] - bgc, db0 = bs[e] - bb;
+      devs.push(dr0 * dr0 + dg0 * dg0 + db0 * db0);
     }
+    devs.sort(function (a, b) { return a - b; });
+    var mad = Math.sqrt(devs[devs.length >> 1] || 0);
+    // 纯色背景 mad≈0 → tol≈14（接近旧版 16，不误伤）；渐变/噪声背景放宽到最多 56
+    var tol = Math.max(14, Math.min(56, Math.round(14 + 2.0 * mad)));
 
-    // 前景连通域
+    // 背景：四边密集种子 + 局部种子色 + 相邻色差双约束洪水填充。
+    // 固定单一主色容差会让渐变/实拍背景爬不动；每个种子带自己的颜色，沿平缓色差推进。
+    var bgMask, seedOf, bgCount;
+    function floodBg(t) {
+      var seedTol2 = t * t * 3;
+      var nt = Math.max(10, Math.round(t * 0.75)), neighTol2 = nt * nt * 3;
+      var mask = new Uint8Array(n);
+      var seed = new Int32Array(n);
+      var qq = new Int32Array(n);
+      var head = 0, tail = 0;
+      var step = Math.max(16, Math.floor(Math.min(iw, ih) / 48));
+      function pushSeed(px) {
+        if (mask[px]) return;
+        mask[px] = 1; seed[px] = px; qq[tail++] = px;
+      }
+      for (var sx = 0; sx < iw; sx += step) { pushSeed(sx); pushSeed((ih - 1) * iw + sx); }
+      for (var sy = 0; sy < ih; sy += step) { pushSeed(sy * iw); pushSeed(sy * iw + iw - 1); }
+      pushSeed(0); pushSeed(iw - 1); pushSeed((ih - 1) * iw); pushSeed(n - 1);
+      while (head < tail) {
+        var c = qq[head++];
+        var cx = c % iw, cy = (c - cx) / iw;
+        var sp = seed[c] * 4, cp = c * 4;
+        var sr = d[sp], sg = d[sp + 1], sb = d[sp + 2];
+        var nb;
+        if (cx > 0) { nb = c - 1; if (!mask[nb]) {
+          var np = nb * 4, a = d[np] - sr, b = d[np + 1] - sg, e2 = d[np + 2] - sb;
+          var f = d[np] - d[cp], g = d[np + 1] - d[cp + 1], h2 = d[np + 2] - d[cp + 2];
+          if (a * a + b * b + e2 * e2 <= seedTol2 && f * f + g * g + h2 * h2 <= neighTol2) {
+            mask[nb] = 1; seed[nb] = seed[c]; qq[tail++] = nb;
+          }
+        } }
+        if (cx < iw - 1) { nb = c + 1; if (!mask[nb]) {
+          var np2 = nb * 4, a2 = d[np2] - sr, b2 = d[np2 + 1] - sg, e3 = d[np2 + 2] - sb;
+          var f2 = d[np2] - d[cp], g2 = d[np2 + 1] - d[cp + 1], h3 = d[np2 + 2] - d[cp + 2];
+          if (a2 * a2 + b2 * b2 + e3 * e3 <= seedTol2 && f2 * f2 + g2 * g2 + h3 * h3 <= neighTol2) {
+            mask[nb] = 1; seed[nb] = seed[c]; qq[tail++] = nb;
+          }
+        } }
+        if (cy > 0) { nb = c - iw; if (!mask[nb]) {
+          var np3 = nb * 4, a3 = d[np3] - sr, b3 = d[np3 + 1] - sg, e4 = d[np3 + 2] - sb;
+          var f3 = d[np3] - d[cp], g3 = d[np3 + 1] - d[cp + 1], h4 = d[np3 + 2] - d[cp + 2];
+          if (a3 * a3 + b3 * b3 + e4 * e4 <= seedTol2 && f3 * f3 + g3 * g3 + h4 * h4 <= neighTol2) {
+            mask[nb] = 1; seed[nb] = seed[c]; qq[tail++] = nb;
+          }
+        } }
+        if (cy < ih - 1) { nb = c + iw; if (!mask[nb]) {
+          var np4 = nb * 4, a4 = d[np4] - sr, b4 = d[np4 + 1] - sg, e5 = d[np4 + 2] - sb;
+          var f4 = d[np4] - d[cp], g4 = d[np4 + 1] - d[cp + 1], h5 = d[np4 + 2] - d[cp + 2];
+          if (a4 * a4 + b4 * b4 + e5 * e5 <= seedTol2 && f4 * f4 + g4 * g4 + h5 * h5 <= neighTol2) {
+            mask[nb] = 1; seed[nb] = seed[c]; qq[tail++] = nb;
+          }
+        } }
+      }
+      return { mask: mask, count: tail };
+    }
+    var fg = floodBg(tol);
+    // 保护：容差过宽把整图几乎全吃成背景时，退回更严的一档重跑
+    if (fg.count > n * 0.92 && tol > 14) fg = floodBg(14);
+    bgMask = fg.mask; bgCount = fg.count;
+
+    // 前景连通域：同时统计每个连通域与各层 plan.box 的重叠像素数
     var lab = new Int32Array(n), cnt = 0, stats = [null];
     for (var p = 0; p < n; p++) {
       if (bgMask[p] || lab[p]) continue;
       cnt++;
-      var q2 = [p], s0 = { area: 0, sx: 0, sy: 0, minx: iw, miny: ih, maxx: 0, maxy: 0 };
+      var q2 = [p], s0 = {
+        area: 0, sx: 0, sy: 0, minx: iw, miny: ih, maxx: 0, maxy: 0,
+        hits: new Int32Array(plan.length)
+      };
       lab[p] = cnt;
       while (q2.length) {
         var c = q2.pop();
@@ -1889,6 +2064,11 @@
         if (cx > s0.maxx) s0.maxx = cx;
         if (cy < s0.miny) s0.miny = cy;
         if (cy > s0.maxy) s0.maxy = cy;
+        var ux = cx / iw, uy = cy / ih;
+        for (var hk = 1; hk < plan.length; hk++) {
+          var hb = plan[hk].box;
+          if (ux >= hb[0] && ux <= hb[0] + hb[2] && uy >= hb[1] && uy <= hb[1] + hb[3]) s0.hits[hk]++;
+        }
         if (cx > 0 && !bgMask[c - 1] && !lab[c - 1]) { lab[c - 1] = cnt; q2.push(c - 1); }
         if (cx < iw - 1 && !bgMask[c + 1] && !lab[c + 1]) { lab[c + 1] = cnt; q2.push(c + 1); }
         if (cy > 0 && !bgMask[c - iw] && !lab[c - iw]) { lab[c - iw] = cnt; q2.push(c - iw); }
@@ -1897,31 +2077,72 @@
       stats.push(s0);
     }
 
-    // 连通域归属：质心落在哪个框就归哪层，否则归最近的框
+    // 连通域归属：按与各层 box 的重叠面积；跨层大块标记为 -2，输出时逐像素按框拆分
     var minArea = Math.max(24, n * 0.00015);
     var owner = new Int32Array(cnt + 1);
     for (var k = 1; k <= cnt; k++) {
       owner[k] = -1;
       var s1 = stats[k];
       if (!s1 || s1.area < minArea) continue;
-      var ccx = s1.sx / s1.area / iw, ccy = s1.sy / s1.area / ih;
-      // 从第 2 层开始找：第 1 层是背景，框覆盖全图，会把所有连通域都吃掉
-      var best = -1, bestD = 1e9;
+      var bh = s1.hits, best = -1, bestHits = 0, second = 0;
       for (var li = 1; li < plan.length; li++) {
-        var b = plan[li].box;
-        if (ccx >= b[0] && ccx <= b[0] + b[2] && ccy >= b[1] && ccy <= b[1] + b[3]) { best = li; break; }
-        var dx = ccx - (b[0] + b[2] / 2), dy = ccy - (b[1] + b[3] / 2);
-        var dd = dx * dx + dy * dy;
-        if (dd < bestD) { bestD = dd; best = li; }
+        var hv = bh[li] || 0;
+        if (hv > bestHits) { second = bestHits; bestHits = hv; best = li; }
+        else if (hv > second) second = hv;
       }
-      owner[k] = best;
+      var ratio = bestHits / s1.area;
+      if (ratio >= 0.22 && second >= s1.area * 0.12) {
+        owner[k] = -2;   // 跨层大块：文字压图/主体相连时按框逐像素切开
+      } else if (ratio >= 0.10) {
+        owner[k] = best;
+      } else {
+        // 没有明显落在任何框里：质心 + 最近框兜底
+        var ccx = s1.sx / s1.area / iw, ccy = s1.sy / s1.area / ih;
+        var bd = -1, bd2 = 1e9;
+        for (var li3 = 1; li3 < plan.length; li3++) {
+          var b = plan[li3].box;
+          if (ccx >= b[0] && ccx <= b[0] + b[2] && ccy >= b[1] && ccy <= b[1] + b[3]) { bd = li3; break; }
+          var dx = ccx - (b[0] + b[2] / 2), dy = ccy - (b[1] + b[3] / 2);
+          var dd = dx * dx + dy * dy;
+          if (dd < bd2) { bd2 = dd; bd = li3; }
+        }
+        owner[k] = bd;
+      }
     }
 
-    // 每层收集自己的连通域
-    var byLayer = [];
-    for (var z = 0; z < plan.length; z++) byLayer.push([]);
-    for (var k2 = 1; k2 <= cnt; k2++) {
-      if (owner[k2] >= 0) byLayer[owner[k2]].push(k2);
+    // 像素归属：整块归 owner[k]；跨层大块(-2)按归一化坐标从高层到低层逐像素落框
+    function pixOwner(p) {
+      var k = lab[p];
+      if (!k) return -1;
+      var o = owner[k];
+      if (o >= 1) return o;
+      if (o !== -2) return -1;
+      var px = p % iw, py = (p - px) / iw;
+      var ux = px / iw, uy = py / ih;
+      for (var z = plan.length - 1; z >= 1; z--) {
+        var b = plan[z].box;
+        if (ux >= b[0] && ux <= b[0] + b[2] && uy >= b[1] && uy <= b[1] + b[3]) return z;
+      }
+      return -1;
+    }
+
+    // 先扫一遍求每层实际外接矩形与非透明像素数
+    var boxes = [], pxCount = [];
+    for (var z0 = 0; z0 < plan.length; z0++) boxes.push(null);
+    for (var pp = 0; pp < n; pp++) {
+      if (bgMask[pp]) continue;
+      var oz = pixOwner(pp);
+      if (oz < 1) continue;
+      var xx2 = pp % iw, yy2 = (pp - xx2) / iw;
+      pxCount[oz] = (pxCount[oz] || 0) + 1;
+      var bs = boxes[oz];
+      if (!bs) boxes[oz] = { minx: xx2, miny: yy2, maxx: xx2, maxy: yy2 };
+      else {
+        if (xx2 < bs.minx) bs.minx = xx2;
+        if (xx2 > bs.maxx) bs.maxx = xx2;
+        if (yy2 < bs.miny) bs.miny = yy2;
+        if (yy2 > bs.maxy) bs.maxy = yy2;
+      }
     }
 
     var items = [];
@@ -1932,17 +2153,10 @@
         // 背景层强制铺满，避免模型给的框偏小导致整张图出洞
         rx = 0; ry = 0; rw = iw; rh = ih;
       } else {
-        var ids = byLayer[li2];
-        if (!ids.length) continue;   // 这层没分到连通域，跳过
-        var mnx = iw, mny = ih, mxx = 0, mxy = 0;
-        for (var q3 = 0; q3 < ids.length; q3++) {
-          var s3 = stats[ids[q3]];
-          if (s3.minx < mnx) mnx = s3.minx;
-          if (s3.miny < mny) mny = s3.miny;
-          if (s3.maxx > mxx) mxx = s3.maxx;
-          if (s3.maxy > mxy) mxy = s3.maxy;
-        }
-        rx = mnx; ry = mny; rw = mxx - mnx + 1; rh = mxy - mny + 1;
+        var bs2 = boxes[li2];
+        if (!bs2) continue;   // 这层没分到像素，跳过
+        rx = bs2.minx; ry = bs2.miny;
+        rw = bs2.maxx - bs2.minx + 1; rh = bs2.maxy - bs2.miny + 1;
       }
       if (rw < 8 || rh < 8) continue;
       var c2 = document.createElement('canvas');
@@ -1955,10 +2169,9 @@
         for (var yy = 0; yy < rh; yy++) {
           var rowP = (ry + yy) * iw + rx;
           for (var xx = 0; xx < rw; xx++) {
-            var pp = rowP + xx;
-            var l3 = lab[pp];
-            if (l3 && owner[l3] === li2) {
-              var si = pp * 4, di = (yy * rw + xx) * 4;
+            var pp2 = rowP + xx;
+            if (pixOwner(pp2) === li2) {
+              var si = pp2 * 4, di = (yy * rw + xx) * 4;
               od[di] = d[si]; od[di + 1] = d[si + 1]; od[di + 2] = d[si + 2]; od[di + 3] = 255;
             }
           }
@@ -1975,13 +2188,74 @@
         w: (rw / iw) * ref.rw,
         h: (rh / ih) * ref.rh,
         name: plan[li2].name,
-        alpha: !isBg
+        alpha: !isBg,
+        px: isBg ? n : (pxCount[li2] || 0)
       });
     }
     return items;
   }
 
-  async function splitToLayers() {
+  // AI 重构拆层：场景底整幅铺满（AI 补全遮挡），叠加层从原图按 box 像素提取，文字层交 PS 直接建可编辑文字图层
+  function buildRebuildItems(img, sceneImg, scenePath, iw, ih, plan, ref) {
+    var cv = document.createElement('canvas');
+    cv.width = iw; cv.height = ih;
+    var ctx = cv.getContext('2d');
+    ctx.drawImage(sceneImg, 0, 0, iw, ih);
+    // 文字层不走像素抠图；只把需要像素提取的叠加区贴回场景底
+    var cutPlan = [plan[0]], cutIdx = [0];
+    for (var i = 1; i < plan.length; i++) {
+      if (plan[i].kind === 'text') continue;
+      var b = plan[i].box, pad = 0.012;
+      var x0 = Math.max(0, Math.floor((b[0] - pad) * iw));
+      var y0 = Math.max(0, Math.floor((b[1] - pad) * ih));
+      var x1 = Math.min(iw, Math.ceil((b[0] + b[2] + pad) * iw));
+      var y1 = Math.min(ih, Math.ceil((b[1] + b[3] + pad) * ih));
+      if (x1 > x0 + 2 && y1 > y0 + 2) {
+        ctx.drawImage(img, x0, y0, x1 - x0, y1 - y0, x0, y0, x1 - x0, y1 - y0);
+      }
+      cutPlan.push(plan[i]);
+      cutIdx.push(i);
+    }
+    var cut = buildSplitLayers(cv, iw, ih, cutPlan, ref);
+    var byPlan = {};
+    for (var c = 1; c < cut.length; c++) {
+      if (!cut[c].alpha) continue;
+      cut[c].name = cutPlan[c].name;
+      byPlan[cutIdx[c]] = cut[c];
+    }
+    var out = [{
+      path: scenePath,
+      x: ref.x, y: ref.y, w: ref.rw, h: ref.rh,
+      name: '场景底·AI重构',
+      alpha: false,
+      px: iw * ih
+    }];
+    for (var j = 1; j < plan.length; j++) {
+      var p = plan[j], nm = p.name;
+      if (p.kind === 'text') {
+        if (!p.text) continue;
+        out.push({
+          textLayer: true,
+          text: p.text,
+          color: p.color,
+          style: p.style,
+          x: ref.x + p.box[0] * ref.rw,
+          y: ref.y + p.box[1] * ref.rh,
+          w: p.box[2] * ref.rw,
+          h: p.box[3] * ref.rh,
+          name: nm,
+          alpha: true
+        });
+      } else if (byPlan[j]) {
+        if (p.kind === 'object') nm += '（请替换实拍图）';
+        byPlan[j].name = nm;
+        out.push(byPlan[j]);
+      }
+    }
+    return out;
+  }
+
+  async function splitToLayers(mode) {
     if (state.busy) return;
     if (!state.key) { setStatus('先填 API Key', 'bad'); return; }
     setBusy(true);
@@ -2007,29 +2281,82 @@
         var b64src = fs.readFileSync(ref.path).toString('base64');
         url = 'data:image/png;base64,' + b64src;
       }
-      setStatus('正在识别元素、生成分层计划…');
-      var out = await chatCall([
-        { role: 'system', content: PLAN_SYSTEM },
-        { role: 'user', content: [
-          { type: 'text', text: '把这张图拆成可编辑图层，输出 JSON 数组。' },
-          { type: 'image_url', image_url: { url: url } }
-        ] }
-      ], 1500);
-      var plan = parsePlan(out.text);
-      if (!plan) throw new Error('模型没给出可用的分层计划');
-      var names = [];
-      for (var i = 0; i < plan.length; i++) names.push(plan[i].name);
-      logLine('plan ' + plan.length + ': ' + names.join(' / '));
+      var isRebuild = (mode === 'rebuild');
+      var plan, items;
+      if (isRebuild) {
+        setStatus('正在识别后期叠加层…');
+        var out = await chatCall([
+          { role: 'system', content: REBUILD_SYSTEM },
+          { role: 'user', content: [
+            { type: 'text', text: '判断哪些是后期叠加层，输出 JSON 数组。' },
+            { type: 'image_url', image_url: { url: url } }
+          ] }
+        ], 3000, { model: PLAN_MODEL, noThink: true, tag: 'rebuild-plan' });
+        plan = parseRebuildPlan(out.text);
+        if (!plan) {
+          var why = planFailReason(out.text);
+          logLine('rebuild plan parse fail: ' + why);
+          throw new Error('模型没给出可用的叠加层计划（' + why + '）');
+        }
+        var onames = [];
+        for (var k = 0; k < plan.length; k++) onames.push(plan[k].name);
+        logLine('rebuild plan ' + plan.length + ': ' + onames.join(' / '));
 
-      setStatus('正在分割前景、按计划分层…');
-      var items = buildSplitLayers(img, iw, ih, plan, ref);
+        setStatus('正在逆向还原场景底（约 15 秒）…');
+        var rmPrompt = buildRemovePrompt(plan);
+        logLine('rebuild prompt: ' + rmPrompt.slice(0, 220));
+        var res = await apiPostPath('/v1/images/edits', {
+          model: MODEL, prompt: rmPrompt, n: 1,
+          watermark: state.watermark, prompt_extend: false,
+          response_format: 'b64_json',
+          size: legalApiSize(iw, ih),
+          images: [{ image_url: url }]
+        });
+        var item0 = res && res.data && res.data[0];
+        if (!item0 || !item0.b64_json) throw new Error('场景底重绘没有返回图片');
+        var buf = Buffer.from(item0.b64_json, 'base64');
+        var scenePath = pathMod.join(state.tmp, 'rebuild_scene_' + Date.now() + '.png');
+        fs.writeFileSync(scenePath, buf);
+        var sceneImg = await loadImageEl(scenePath);
+        if (!sceneImg) throw new Error('读不到还原的场景底');
+        logLine('rebuild scene ok ' + pngDim(buf) + ' ' + buf.length + 'B');
+
+        setStatus('正在提取叠加层、按层级归组…');
+        items = buildRebuildItems(img, sceneImg, scenePath, iw, ih, plan, ref);
+      } else {
+        setStatus('正在识别元素、生成分层计划…');
+        var out = await chatCall([
+          { role: 'system', content: PLAN_SYSTEM },
+          { role: 'user', content: [
+            { type: 'text', text: '把这张图拆成可编辑图层，输出 JSON 数组。' },
+            { type: 'image_url', image_url: { url: url } }
+          ] }
+        ], 3000, { model: PLAN_MODEL, noThink: true, tag: 'plan' });
+        plan = parsePlan(out.text);
+        if (!plan) {
+          var why = planFailReason(out.text);
+          logLine('plan parse fail: ' + why);
+          throw new Error('模型没给出可用的分层计划（' + why + '）');
+        }
+        var names = [];
+        for (var i = 0; i < plan.length; i++) names.push(plan[i].name);
+        logLine('plan ' + plan.length + ': ' + names.join(' / '));
+
+        setStatus('正在分割前景、按计划分层…');
+        items = buildSplitLayers(img, iw, ih, plan, ref);
+      }
       var matted = 0;
       for (var q = 0; q < items.length; q++) if (items[q].alpha) matted++;
       if (!items.length) throw new Error('没有可切的区域');
       logLine('split items ' + items.length + ', matted ' + matted);
+      logLine('split px ' + items.map(function (it) { return it.px; }).join('/'));
 
       // 有背景层时才隐藏原层：否则会把底图藏起来，画面出洞
-      var payload = { items: items, hideSrc: (plan[0] && plan[0].kind === 'background' && items.length && items[0].alpha === false) ? 1 : 0 };
+      var payload = {
+        items: items,
+        hideSrc: (plan[0] && (plan[0].kind === 'background' || plan[0].kind === 'scene') &&
+          items.length && items[0].alpha === false) ? 1 : 0
+      };
       var raw = await hostEval('placeSplitLayers(' + JSON.stringify(JSON.stringify(payload)) + ')', 120000);
       var r = parse(raw);
       if (!r || !r.ok) throw new Error('放置图层失败：' + String(raw).slice(0, 120));
@@ -2554,7 +2881,8 @@
     $('refClear').onclick = clearRef;
     $('refAdd').onclick = importRefs;
     $('refAddSel').onclick = addRef;
-    $('splitLayers').onclick = splitToLayers;
+    $('splitLayers').onclick = function () { splitToLayers('pixel'); };
+    $('splitRebuild').onclick = function () { splitToLayers('rebuild'); };
     $('copyMain').addEventListener('input', applyCopy);
     $('copySub').addEventListener('input', applyCopy);
     $('copySell').addEventListener('input', applyCopy);

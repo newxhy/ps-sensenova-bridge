@@ -295,6 +295,8 @@
       }
       var hit = S.elementAt(curList(), p[0], p[1]);
       if (hit) {
+        // 单击 = 只选当前元素（清掉其他勾选）；Ctrl/Shift 点击 = 加选
+        if (!ev.ctrlKey && !ev.shiftKey) { ui.sel = {}; }
         ui.selectedId = hit.id; ui.sel[hit.id] = true;
         if (ui.visible[hit.id] === false) { ui.visible[hit.id] = true; schedulePreview(); }
         render();
@@ -389,6 +391,9 @@
       ui.all = []; ui.ref = null; ui.img = null; ui.sel = {}; ui.visible = {}; ui.selectedId = null;
       if (ui.history) ui.history.reset([]);
       render();
+      $('ssState').textContent = '已提取 ' + r.n + ' 层';
+      var listBox = $('ssList');
+      if (listBox) listBox.innerHTML = '<div class="ss-empty">已提取 ' + r.n + ' 层到「' + esc(r.group) + '」。重新识别请点「识别并预览轮廓」。</div>';
       b.setStatus('已提取 ' + r.n + ' 层（' + r.group + '）· 原图作为隐藏参考层保留', 'ok');
       b.refreshInfo();
     } catch (e) {

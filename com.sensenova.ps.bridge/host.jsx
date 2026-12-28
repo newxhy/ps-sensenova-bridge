@@ -683,9 +683,10 @@ function _drawOutlineLayer(doc, el) {
     var sw = Math.max(4, Math.round(Math.min(W, H) / 300));
     try {
         doc.selection.select(pts, SelectionType.REPLACE, 0, true);
+        // 注意：本机 PS 23.5 的 Selection.stroke 只接受 3 个参数，传 BlendMode 会报“枚举值类型错误”
         // 深色底描边 + 彩色描边，大图上也醒目
-        doc.selection.stroke(_hexColor('111111'), sw + 2, StrokeLocation.CENTER, BlendMode.NORMAL, 100, false);
-        doc.selection.stroke(col, sw, StrokeLocation.CENTER, BlendMode.NORMAL, 100, false);
+        doc.selection.stroke(_hexColor('111111'), sw + 2, StrokeLocation.CENTER);
+        doc.selection.stroke(col, sw, StrokeLocation.CENTER);
     } catch (e) { }
     try { doc.selection.deselect(); } catch (e2) { }
     return layer;

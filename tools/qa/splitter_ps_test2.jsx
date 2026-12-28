@@ -1,5 +1,5 @@
 #target photoshop
-/* 智能拆层集成测试 2：1781x2353 原图 + 组件模式 + 原图层像素不变性 */
+/* 元素提取集成测试 2：1781x2353 原图 + 组件模式 + 原图层像素不变性 */
 function ser(v) {
     if (v === null || v === undefined) return 'null';
     if (typeof v === 'number' || typeof v === 'boolean') return String(v);

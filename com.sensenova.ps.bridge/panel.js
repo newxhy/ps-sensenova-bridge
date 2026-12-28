@@ -90,7 +90,7 @@
   var BUSY_IDS = ['key', 'saveKey', 'testKey', 'clearKey', 'refSel', 'refDoc', 'refClear',
     'layerOnly', 'autoAlign', 'prompt', 'stretch', 'wm', 'aiExpand', 'matchTex', 'feather', 'run',
     'expandPrompt', 'refAdd', 'refAddSel', 'splitLayers', 'splitRebuild', 'selfFix', 'fixRedraw',
-    'ssAnalyze', 'ssCancel', 'ssExtract', 'ssUndo', 'ssRedo', 'ssFeather',
+    'ssAnalyze', 'ssCancel', 'ssExtract', 'ssExtractAll', 'ssUndo', 'ssRedo', 'ssFeather',
     'ssModeComplete', 'ssModeComponent', 'ssLabels',
     'styleSearch', 'sdFill', 'sdFillEn', 'sdUndo', 'sdClear', 'revPrompt', 'revUndo'];
   // 长任务期间把全部参数控件锁住：避免等待 20–40 秒时改 Key/图层/对齐/质感，导致请求与回填参数不一致
@@ -389,7 +389,7 @@
     return { ok: true, ref: r };
   }
 
-  // 智能拆层用：导出整幅可见画面（不受「仅当前图层」影响），供视觉分析/轮廓规划使用
+  // 元素提取用：导出整幅可见画面（不受「仅当前图层」影响），供视觉分析/轮廓规划使用
   async function exportForSplit(maxSide) {
     if (!(await refreshInfo())) return { ok: false, msg: '先在 Photoshop 里打开一张图' };
     if (!state.tmp) state.tmp = String(await hostEval('tempDir()', 6000));
@@ -2912,7 +2912,7 @@
     $('splitLayers').onclick = function () { splitToLayers('pixel'); };
     $('splitRebuild').onclick = function () { splitToLayers('rebuild'); };
 
-    // 智能拆层（v0.16.0）：把私有能力暴露给 splitter-ui.js，并初始化它的 UI
+    // 元素提取（v0.16.0）：把私有能力暴露给 splitter-ui.js，并初始化它的 UI
     window.__SNB__ = {
       hostEval: hostEval, chatCall: chatCall, refJpeg: refJpeg, exportForSplit: exportForSplit,
       loadImageEl: loadImageEl, state: state, logLine: logLine, setStatus: setStatus,

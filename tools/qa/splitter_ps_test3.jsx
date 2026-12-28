@@ -1,5 +1,5 @@
 #target photoshop
-/* 智能拆层集成测试 3：预览可见性开关 + 顶点修改后重绘 */
+/* 元素提取集成测试 3：预览可见性开关 + 顶点修改后重绘 */
 (function () {
     app.displayDialogs = DialogModes.NO;
     var ROOT = 'I:/USER/文档/deepseek-harness/default-workspace/';

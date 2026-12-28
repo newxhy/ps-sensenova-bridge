@@ -245,7 +245,7 @@ input.search:focus{border-color:var(--accent)}
   color:#9a9a9a;font-size:11px;text-align:center;background:rgba(0,0,0,.6);
 }
 
-/* ===== 智能拆层 v0.16.0 ===== */
+/* ===== 元素提取 v0.16.0 ===== */
 .ss-canvas-wrap{background:#141414;border:1px solid #2e2e2e;border-radius:4px;padding:4px;margin:4px 0}
 #ssCanvas{display:block;margin:0 auto;cursor:crosshair;border-radius:3px}
 .ss-tools{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin-top:4px}

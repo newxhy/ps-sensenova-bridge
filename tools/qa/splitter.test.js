@@ -1,4 +1,4 @@
-/* 智能拆层纯逻辑单元测试：node tools/qa/splitter.test.js */
+/* 元素提取纯逻辑单元测试：node tools/qa/splitter.test.js */
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');

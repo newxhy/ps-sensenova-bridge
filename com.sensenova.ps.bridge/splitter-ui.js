@@ -1,5 +1,5 @@
 /* ============================================================
-   splitter-ui.js —— 智能图像拆层面板 UI
+   splitter-ui.js —— 元素提取面板 UI
    阶段 C/D：轮廓预览、元素选择、顶点编辑、撤销/重做、确认提取
    依赖：window.SNBSplitter（splitter.js）、window.__SNB__（panel.js 暴露的桥）
    ============================================================ */
@@ -47,7 +47,7 @@
   // ---------- 面板桥 ----------
   function setBusy(b) {
     ui.busy = !!b;
-    var ids = ['ssAnalyze', 'ssCancel', 'ssExtract', 'ssUndo', 'ssRedo'];
+    var ids = ['ssAnalyze', 'ssCancel', 'ssExtract', 'ssExtractAll', 'ssUndo', 'ssRedo'];
     for (var i = 0; i < ids.length; i++) { var el = $(ids[i]); if (el) el.disabled = !!b; }
     if (!b) updateButtons();
   }
@@ -56,6 +56,14 @@
     var list = curList(), sel = selectedIds(), withPoly = 0;
     for (var i = 0; i < sel.length; i++) { var e = byId(sel[i]); if (e && e.polygon_outline) withPoly++; }
     var ex = $('ssExtract'); if (ex) ex.disabled = ui.busy || !withPoly;
+    var ea = $('ssExtractAll');
+    if (ea) {
+      var anyPoly = false;
+      for (var k = 0; k < list.length; k++) {
+        if (list[k].polygon_outline && S.validatePolygon(list[k].polygon_outline).ok) { anyPoly = true; break; }
+      }
+      ea.disabled = ui.busy || !anyPoly;
+    }
     var u = $('ssUndo'), r = $('ssRedo');
     if (u) u.disabled = ui.busy || !ui.history || !ui.history.canUndo();
     if (r) r.disabled = ui.busy || !ui.history || !ui.history.canRedo();
@@ -130,7 +138,7 @@
       b.setStatus('已识别 ' + st.modeTotal + ' 个元素（' + st.withPolygon + ' 个带轮廓）· 点击画布选择要拆的元素', 'ok');
     } catch (e) {
       b.logLine('ss err ' + (e && e.message ? e.message : e));
-      b.setStatus('智能拆层失败：' + (e && e.message ? e.message : e), 'bad');
+      b.setStatus('元素提取失败：' + (e && e.message ? e.message : e), 'bad');
     } finally {
       setBusy(false);
     }
@@ -368,10 +376,11 @@
   }
 
   // ---------- 确认提取 ----------
-  async function extract() {
+  // ids 省略 = 用勾选的元素；传入 ids = 按指定元素集合提取（「全部提取」用）
+  async function extract(ids) {
     if (ui.busy) return;
     var b = B(); if (!b) return;
-    var sel = S.extractionSelection(ui.all, ui.mode, selectedIds());
+    var sel = S.extractionSelection(ui.all, ui.mode, ids || selectedIds());
     if (!sel.length) { b.setStatus('先勾选至少一个带轮廓的元素', 'bad'); return; }
     var f = $('ssFeather') ? Number($('ssFeather').value) || 0 : 0;
     setBusy(true); setState('正在按轮廓提取原图像素…');
@@ -404,12 +413,26 @@
     }
   }
 
+  // 全部提取：把当前模式下所有带合法轮廓的元素各自提取成独立图层（默认模式下不含组件）
+  async function extractAll() {
+    if (ui.busy) return;
+    var b = B(); if (!b) return;
+    var list = curList(), ids = [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].polygon_outline && S.validatePolygon(list[i].polygon_outline).ok) ids.push(list[i].id);
+    }
+    if (!ids.length) { b.setStatus('没有带轮廓的元素可提取', 'bad'); return; }
+    b.logLine('ss extract all ' + ids.length + ' elements: ' + ids.join(','));
+    await extract(ids);
+  }
+
   // ---------- 初始化 ----------
   function init() {
     var a = $('ssAnalyze'); if (!a) return;
     a.onclick = analyze;
     $('ssCancel').onclick = cancel;
-    $('ssExtract').onclick = extract;
+    $('ssExtract').onclick = function () { extract(); };
+    if ($('ssExtractAll')) $('ssExtractAll').onclick = extractAll;
     $('ssUndo').onclick = function () { if (ui.busy) return; var s = ui.history.undo(); if (s) restore(s); };
     $('ssRedo').onclick = function () { if (ui.busy) return; var s = ui.history.redo(); if (s) restore(s); };
     $('ssModeComplete').onchange = function () { if (this.checked) switchMode('default_complete'); };
@@ -432,5 +455,5 @@
   var _renderCanvas = renderCanvas;
   renderCanvas = function () { fitCanvas(); _renderCanvas(); };
 
-  window.SNBSplitterUI = { init: init, analyze: analyze, extract: extract, cancel: cancel, state: ui, render: render };
+  window.SNBSplitterUI = { init: init, analyze: analyze, extract: extract, extractAll: extractAll, cancel: cancel, state: ui, render: render };
 })();

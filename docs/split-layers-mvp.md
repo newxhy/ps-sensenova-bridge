@@ -1,4 +1,4 @@
-# 智能图像拆层（MVP）· v0.16.0
+# 元素提取（MVP）· v0.16.0
 
 > 基于 SenseNova 视觉理解 + Photoshop 原生选区/蒙版，不新增付费服务、不要求本地模型、不推翻现有插件架构。
 
@@ -31,12 +31,12 @@
 - `docs/split-layers-mvp.md`：本文件。
 
 **修改**
-- `com.sensenova.ps.bridge/index.html`：新增「智能拆层（先看轮廓再提取）」区块；加载 `splitter.js` / `splitter-ui.js`；版本号 0.16.0。
+- `com.sensenova.ps.bridge/index.html`：新增「元素提取（先看轮廓再提取）」区块；加载 `splitter.js` / `splitter-ui.js`；版本号 0.16.0。
 - `com.sensenova.ps.bridge/panel.js`：新增 `exportForSplit()`；`BUSY_IDS` 增加新控件；boot 时暴露 `window.__SNB__` 并初始化 `SNBSplitterUI`。**原有 `splitToLayers` / `placeSplitLayers` / 所有生成流程未改。**
 - `com.sensenova.ps.bridge/host.jsx`：末尾追加 `openOutlinePreview` / `refreshOutlinePreview` / `setOutlineVisibility` / `closeOutlinePreview` / `extractElementsFromOutlines`。
 - `com.sensenova.ps.bridge/styles.css`：新增 `.ss-*` 样式。
 - `com.sensenova.ps.bridge/CSXS/manifest.xml`：0.15.0 → 0.16.0。
-- `README.md`：新增「智能拆层（v0.16.0）」说明与更新日志。
+- `README.md`：新增「元素提取（v0.16.0）」说明与更新日志。
 
 ## 3. 数据结构
 
@@ -109,7 +109,7 @@
 
 1. Photoshop 打开海报（原图保持可见、活动图层为要提取的图层）。
 2. 打开面板「窗口 → 扩展功能 → 日日新 · 生图回填」，确认 API Key 已保存。
-3. 「智能拆层（先看轮廓再提取）」区：选「完整商品」（默认）或「组件模式」。
+3. 「元素提取（先看轮廓再提取）」区：选「完整商品」（默认）或「组件模式」。
 4. 点「识别并预览轮廓」→ SenseNova 识别元素（阶段 1）→ 规划多边形（阶段 2）→ 自动打开「轮廓预览 · 原文件名」文档并显示彩色轮廓与标签；原文档不变。
 5. 在面板画布（或元素列表）点选要拆的元素：勾选框 = 参与提取；眼睛 = 显示/隐藏轮廓；拖顶点移动、双击边加点、右键顶点删点、Alt+点击边加点；「撤销/重做」可回退。
 6. 点「确认提取」：原文档生成 `拆分 · <原层名>` 组，图层命名 `ID · 名称`，原图隐藏保留；预览文档自动关闭。

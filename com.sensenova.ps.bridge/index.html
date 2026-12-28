@@ -11,7 +11,7 @@
   <header class="hdr">
     <span class="brand">日日新<b>生图回填</b></span>
     <span class="dot" id="dot"></span>
-    <span class="ver">v0.16.2</span>
+    <span class="ver">v0.16.3</span>
   </header>
 
   <section class="block">
@@ -169,7 +169,7 @@
 
   <section class="block" id="smartSplit">
     <div class="row">
-      <span class="label">智能拆层（先看轮廓再提取）</span>
+      <span class="label">元素提取（先看轮廓再提取）</span>
       <span class="spacer"></span>
       <span class="hint" id="ssState">—</span>
     </div>
@@ -197,6 +197,7 @@
       <input id="ssFeather" class="num" type="number" min="0" max="40" step="1" value="0" />
       <span class="hint">px · 0 = 硬边</span>
       <span class="spacer"></span>
+      <button id="ssExtractAll" class="ghost" disabled title="把当前模式下识别到的所有元素，各自提取成一个独立图层（每层带蒙版）">全部提取</button>
       <button id="ssExtract" class="primary" disabled title="只有点这里才会按确认后的多边形从原图提取像素、建透明图层与蒙版">确认提取</button>
     </div>
     <div class="hint">阶段：识别 → 轮廓规划 → PS 预览 → 勾选/修点 → 确认提取。轮廓只是规划线，不是 Mask；玻璃、液体、水彩软边等透明边缘需在 PS 里用选区/蒙版精修。默认不拆商品内部组件。</div>

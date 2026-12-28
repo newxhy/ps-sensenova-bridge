@@ -1,5 +1,5 @@
 #target photoshop
-/* 智能拆层 Photoshop 集成测试：轮廓预览 + 确认提取（u15_v2.png 1781x2353） */
+/* 元素提取 Photoshop 集成测试：轮廓预览 + 确认提取（u15_v2.png 1781x2353） */
 function ser(v) {
     if (v === null || v === undefined) return 'null';
     if (typeof v === 'number' || typeof v === 'boolean') return String(v);

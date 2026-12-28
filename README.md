@@ -201,6 +201,20 @@
 
 局限：重构层给的是视觉合理、可继续编辑的分层起点，不是像素级复原；文字层是重制而非原字体/描边/变形的完整还原，细线图标与玻璃瓶半透明反光仍可能需手修蒙版。PS 的 `autoCutout` 视设置可能走云端处理，不承诺纯离线。全程只依赖 PS + SenseNova API，不增加本地模型或第三方工具。
 
+## 智能拆层（v0.16.0，先看轮廓再提取）
+
+面向「识别 → 轮廓预览 → 人工确认 → 原图提取」四阶段，不新增付费服务、不要求本地模型。
+
+1. **识别**：`sensenova-6.9-flash` 输出元素 JSON（id / name / category / bbox / z_index / occlusion / segmentation_available=false）。
+2. **轮廓规划**：同一模型补充 `polygon_outline`、`alpha_complex`、`uncertain`、`extraction_priority`、`polygon_note`；轮廓只是规划线，不是 Mask。
+3. **Photoshop 轮廓预览**：新建独立「轮廓预览 · 原文件名」文档，逐元素画彩色描边 + 标签层；原文档与原图层完全不动。面板画布同步显示，可点选元素、显隐轮廓、拖顶点/加点/删点、撤销重做。
+4. **确认后提取**：点「确认提取」才在原文档按多边形建选区 → 减去上层遮挡者 → 可选羽化 → 图层蒙版，归组「拆分 · 原层名」，图层名 `ID · 名称`，原图隐藏保留为参考，画布尺寸与位置不变。
+
+- **商品默认完整**：`完整商品` 模式只输出一个完整商品层；`组件模式` 才拆分 `part_of` / `component_mode_only=true` 的内部组件（玻璃、油液、标签、瓶塞、麻绳、蜡封、标签文字/插画）。
+- 玻璃、液体、水彩软边等 `alpha_complex=true` 的元素会提示在 PS 中精修蒙版；`uncertain=true` 的轮廓为近似值。
+- 背景修复不阻塞本流程：需要时继续用「AI 重构拆层」（可选，1 次出图）。
+- 详细架构、数据结构、测试与限制见 [`docs/split-layers-mvp.md`](docs/split-layers-mvp.md)。
+
 ## 海报与信息图
 
 风格库新增「海报」分类（4 款，3:4）：产品海报·主标题压图、大促信息图、卖点对比图、拼贴手账海报。模板里用 `[主标题]` `[副标题]` `[卖点1..3]` `[价格]` `[日期]` 占位。
@@ -229,6 +243,14 @@ U1.6 的文字渲染很强，但也会出乱码。两条路径都按官方 `prom
 - **结果操作**：生成后「查看原尺寸」按 1:1 覆盖显示（点击关闭）；「导出」另存 PNG；生成等待中「取消」可中断请求（直连会 destroy 请求，系统通道会 kill 子进程），取消后不回填
 
 ## 更新日志
+
+**v0.16.0**
+
+- **新增「智能拆层（先看轮廓再提取）」四阶段 MVP**：阶段 1 元素识别 → 阶段 2 多边形轮廓规划 → 阶段 3 Photoshop 轮廓预览（独立「轮廓预览」文档 + 面板画布，支持点选/显隐/顶点编辑/撤销重做）→ 阶段 4 确认后才按原图像素建蒙版图层
+- **商品默认完整模式**：`default_complete` 只提取完整商品；`component` 模式才拆 `part_of` / `component_mode_only` 的内部组件，组件模式不污染默认模式
+- **新 host 函数**：`openOutlinePreview` / `refreshOutlinePreview` / `setOutlineVisibility` / `closeOutlinePreview` / `extractElementsFromOutlines`
+- **坐标映射**：`pixel = normalized / 1000 * 画布尺寸`；实测 1781×2353 瓶子层位置误差 < 1px；原图层像素不变
+- **不新增依赖**：仅复用现有 SenseNova 对话 API 与 Photoshop 原生选区/蒙版；`tools/qa/splitter.test.js` 21 项单测
 
 **v0.15.0**
 

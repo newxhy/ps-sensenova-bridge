@@ -11,7 +11,7 @@
   <header class="hdr">
     <span class="brand">日日新<b>生图回填</b></span>
     <span class="dot" id="dot"></span>
-    <span class="ver">v0.15.0</span>
+    <span class="ver">v0.16.0</span>
   </header>
 
   <section class="block">
@@ -167,6 +167,41 @@
     </div>
   </section>
 
+  <section class="block" id="smartSplit">
+    <div class="row">
+      <span class="label">智能拆层（先看轮廓再提取）</span>
+      <span class="spacer"></span>
+      <span class="hint" id="ssState">—</span>
+    </div>
+    <div class="row">
+      <label class="chk" title="商品保持完整：瓶身+瓶塞+标签+瓶内液体作为一个整体提取"><input type="radio" name="ssMode" id="ssModeComplete" checked />完整商品</label>
+      <label class="chk" title="额外拆分 part_of / component_mode_only 标记的内部组件（玻璃/油液/标签/瓶塞…）"><input type="radio" name="ssMode" id="ssModeComponent" />组件模式</label>
+      <span class="spacer"></span>
+      <label class="chk" title="在画布和 PS 预览层上显示元素名称/ID"><input type="checkbox" id="ssLabels" checked />标签</label>
+    </div>
+    <div class="row">
+      <button id="ssAnalyze" class="primary grow" title="SenseNova 6.9 Flash 视觉分析：阶段1识别元素 → 阶段2规划多边形轮廓 → Photoshop 打开轮廓预览文档（不改原图）">识别并预览轮廓</button>
+      <button id="ssCancel" class="ghost" disabled title="关闭「轮廓预览」文档，丢弃未确认的修改">取消预览</button>
+    </div>
+    <div class="ss-canvas-wrap" id="ssCanvasWrap" hidden>
+      <canvas id="ssCanvas" width="300" height="300"></canvas>
+      <div class="ss-tools">
+        <button id="ssUndo" class="ghost tiny" disabled>撤销</button>
+        <button id="ssRedo" class="ghost tiny" disabled>重做</button>
+        <span class="hint">点选元素 · 拖顶点移动 · 双击边加点 · 右键顶点删点 · Alt+点击边加点</span>
+      </div>
+    </div>
+    <div class="ss-list" id="ssList"></div>
+    <div class="row">
+      <span class="label">边缘羽化</span>
+      <input id="ssFeather" class="num" type="number" min="0" max="40" step="1" value="0" />
+      <span class="hint">px · 0 = 硬边</span>
+      <span class="spacer"></span>
+      <button id="ssExtract" class="primary" disabled title="只有点这里才会按确认后的多边形从原图提取像素、建透明图层与蒙版">确认提取</button>
+    </div>
+    <div class="hint">阶段：识别 → 轮廓规划 → PS 预览 → 勾选/修点 → 确认提取。轮廓只是规划线，不是 Mask；玻璃、液体、水彩软边等透明边缘需在 PS 里用选区/蒙版精修。默认不拆商品内部组件。</div>
+  </section>
+
   <section class="block">
     <div class="row">
       <span class="label">图像到图层</span>
@@ -187,6 +222,8 @@
   <div class="viewer-hint">1:1 原尺寸 · 点击任意处关闭</div>
 </div>
 <script src="./styles/catalog-styles.js"></script>
+<script src="./splitter.js"></script>
+<script src="./splitter-ui.js"></script>
 <script src="./panel.js"></script>
 </body>
 </html>

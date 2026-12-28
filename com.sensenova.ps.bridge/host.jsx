@@ -638,3 +638,216 @@ function placeSplitLayers(itemsJson) {
             ai: aiLog.join(' | '), warns: warns.join(' | ') });
     });
 }
+
+/* ===== 智能图像拆层（v0.16.0 MVP）：轮廓预览 + 确认后原图提取 =====
+   设计原则：
+   - 预览只建独立「轮廓预览」文档，绝不改动原文档与原图层；
+   - 轮廓只是 polygon_outline 的描边可视化，不是像素级 Mask；
+   - 用户确认（面板点「确认提取」）后，才在原文档按多边形选区 + 图层蒙版建透明图层；
+   - 原始图片作为隐藏参考层保留，图层使用「元素ID · 元素名称」命名。 */
+
+function _hexColor(hex) {
+    var c = new SolidColor();
+    try { c.rgb.hexValue = String(hex || 'FF3366').replace('#', ''); } catch (e) { }
+    return c;
+}
+
+function _findDocById(id) {
+    for (var i = 0; i < app.documents.length; i++) {
+        if (app.documents[i].id === id) return app.documents[i];
+    }
+    return null;
+}
+
+function _findPreviewDoc() {
+    for (var i = 0; i < app.documents.length; i++) {
+        var n = String(app.documents[i].name);
+        if (n.indexOf('轮廓预览 · ') === 0) return app.documents[i];
+    }
+    return null;
+}
+
+function _polyPx(poly, W, H) {
+    var out = [];
+    for (var i = 0; i < poly.length; i++) out.push([poly[i][0] / 1000 * W, poly[i][1] / 1000 * H]);
+    return out;
+}
+
+function _drawOutlineLayer(doc, el) {
+    var W = doc.width.as('px'), H = doc.height.as('px');
+    var pts = _polyPx(el.polygon_outline, W, H);
+    var layer = doc.artLayers.add();
+    layer.name = '轮廓 · ' + el.id + ' · ' + el.name;
+    doc.activeLayer = layer;
+    var col = _hexColor(el.color);
+    var sw = Math.max(4, Math.round(Math.min(W, H) / 300));
+    try {
+        doc.selection.select(pts, SelectionType.REPLACE, 0, true);
+        // 深色底描边 + 彩色描边，大图上也醒目
+        doc.selection.stroke(_hexColor('111111'), sw + 2, StrokeLocation.CENTER, BlendMode.NORMAL, 100, false);
+        doc.selection.stroke(col, sw, StrokeLocation.CENTER, BlendMode.NORMAL, 100, false);
+    } catch (e) { }
+    try { doc.selection.deselect(); } catch (e2) { }
+    return layer;
+}
+
+function _drawLabelLayer(doc, el) {
+    var W = doc.width.as('px'), H = doc.height.as('px');
+    var tl = doc.artLayers.add();
+    tl.name = '标签 · ' + el.id;
+    tl.kind = LayerKind.TEXT;
+    var ti = tl.textItem;
+    ti.contents = String(el.label || (el.id + ' · ' + el.name));
+    try { ti.size = UnitValue(22, 'pt'); } catch (e) { }
+    try { ti.color = _hexColor(el.color); } catch (e2) { }
+    var lx = Math.min(W - 20, el.bbox[0] / 1000 * W + 4);
+    var ly = Math.min(H - 10, el.bbox[1] / 1000 * H + 26);
+    try { ti.position = [UnitValue(Math.max(0, lx), 'px'), UnitValue(Math.max(0, ly), 'px')]; } catch (e3) { }
+    return tl;
+}
+
+// payload: {docId, elements:[{id,name,category,color,polygon_outline,bbox,label}]}
+function openOutlinePreview(payloadJson) {
+    return _wrap(function () {
+        var payload = null;
+        try { payload = eval('(' + payloadJson + ')'); } catch (e0) { payload = null; }
+        if (!payload || !payload.elements || !payload.elements.length) {
+            return _json({ ok: 0, msg: '没有可预览的轮廓' });
+        }
+        var src = _findDocById(payload.docId);
+        if (!src) return _json({ ok: 0, msg: '找不到原文档（可能已关闭或已切换）' });
+        var old = _findPreviewDoc();
+        if (old) { try { old.close(SaveOptions.DONOTSAVECHANGES); } catch (e1) { } }
+        app.activeDocument = src;
+        var pv = src.duplicate('轮廓预览 · ' + src.name, false);
+        app.activeDocument = pv;
+        var els = payload.elements, made = 0;
+        for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            if (!el || !el.polygon_outline || el.polygon_outline.length < 3) continue;
+            try { _drawOutlineLayer(pv, el); made++; } catch (e2) { }
+            try { if (el.label) _drawLabelLayer(pv, el); } catch (e3) { }
+        }
+        try { pv.selection.deselect(); } catch (e4) { }
+        try { app.activeDocument = src; } catch (e5) { }
+        return _json({ ok: 1, previewDoc: String(pv.name), n: made });
+    });
+}
+
+// 重新绘制预览文档里的轮廓层（顶点编辑后调用）
+function refreshOutlinePreview(payloadJson) {
+    return _wrap(function () {
+        var payload = null;
+        try { payload = eval('(' + payloadJson + ')'); } catch (e0) { payload = null; }
+        var pv = _findPreviewDoc();
+        if (!pv) return _json({ ok: 0, msg: '预览文档不存在' });
+        app.activeDocument = pv;
+        for (var i = pv.artLayers.length - 1; i >= 0; i--) {
+            var l = pv.artLayers[i], nm = String(l.name);
+            if (nm.indexOf('轮廓 · ') === 0 || nm.indexOf('标签 · ') === 0) {
+                try { l.remove(); } catch (e1) { }
+            }
+        }
+        var els = (payload && payload.elements) || [], made = 0;
+        for (var j = 0; j < els.length; j++) {
+            var el = els[j];
+            if (!el || !el.polygon_outline || el.polygon_outline.length < 3) continue;
+            try { _drawOutlineLayer(pv, el); made++; } catch (e2) { }
+            try { if (el.label) _drawLabelLayer(pv, el); } catch (e3) { }
+        }
+        try { pv.selection.deselect(); } catch (e4) { }
+        return _json({ ok: 1, n: made });
+    });
+}
+
+// payload: {id, visible}
+function setOutlineVisibility(payloadJson) {
+    return _wrap(function () {
+        var payload = null;
+        try { payload = eval('(' + payloadJson + ')'); } catch (e0) { payload = null; }
+        var pv = _findPreviewDoc();
+        if (!pv) return _json({ ok: 0 });
+        try { app.activeDocument = pv; } catch (eA) { }
+        var id = payload && payload.id ? String(payload.id) : '';
+        var vis = !!(payload && payload.visible);
+        var hit = 0;
+        for (var i = 0; i < pv.artLayers.length; i++) {
+            var l = pv.artLayers[i], nm = String(l.name);
+            if (nm.indexOf('轮廓 · ' + id + ' · ') === 0 || nm === ('标签 · ' + id)) {
+                try { l.visible = vis; hit++; } catch (e1) { }
+            }
+        }
+        return _json({ ok: 1, hit: hit });
+    });
+}
+
+function closeOutlinePreview() {
+    return _wrap(function () {
+        var pv = _findPreviewDoc();
+        if (pv) { try { pv.close(SaveOptions.DONOTSAVECHANGES); } catch (e1) { } }
+        return _json({ ok: 1 });
+    });
+}
+
+// payload: {docId, srcLayerId, srcLayerName, feather, elements:[{id,name,polygon_outline,alpha_complex,uncertain,subtract}]}
+function extractElementsFromOutlines(payloadJson) {
+    return _wrap(function () {
+        var payload = null;
+        try { payload = eval('(' + payloadJson + ')'); } catch (e0) { payload = null; }
+        if (!payload || !payload.elements || !payload.elements.length) {
+            return _json({ ok: 0, msg: '没有确认要提取的元素' });
+        }
+        var doc = _findDocById(payload.docId);
+        if (!doc) return _json({ ok: 0, msg: '找不到原文档（可能已关闭或已切换）' });
+        app.activeDocument = doc;
+        var src = null;
+        if (payload.srcLayerId) { try { src = _findLayerById(doc, payload.srcLayerId); } catch (e1) { } }
+        if (!src && payload.srcLayerName) {
+            for (var li = 0; li < doc.layers.length; li++) {
+                if (String(doc.layers[li].name) === String(payload.srcLayerName)) { src = doc.layers[li]; break; }
+            }
+        }
+        if (!src) { try { src = doc.activeLayer; } catch (e2) { } }
+        if (!src) return _json({ ok: 0, msg: '没有可提取的源图层' });
+
+        var W = doc.width.as('px'), H = doc.height.as('px');
+        var made = [], madeNames = [], warns = [];
+        var els = payload.elements;
+        for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            if (!el.polygon_outline || el.polygon_outline.length < 3) continue;
+            try {
+                doc.activeLayer = src;
+                var nl = src.duplicate();
+                doc.activeLayer = nl;
+                var pts = _polyPx(el.polygon_outline, W, H);
+                doc.selection.select(pts, SelectionType.REPLACE, 0, true);
+                // 被遮挡区域不作为可见像素：减去遮挡者的轮廓
+                var subs = el.subtract || [];
+                for (var s = 0; s < subs.length; s++) {
+                    if (!subs[s] || subs[s].length < 3) continue;
+                    try { doc.selection.select(_polyPx(subs[s], W, H), SelectionType.DIMINISH, 0, true); } catch (eS) { }
+                }
+                var f = Number(el.feather || payload.feather || 0);
+                if (f > 0) { try { doc.selection.feather(f); } catch (eF) { } }
+                _maskFromSelection();
+                try { doc.selection.deselect(); } catch (eD) { }
+                nl.name = String(el.id) + ' · ' + String(el.name);
+                made.push(nl);
+                madeNames.push(String(el.id));
+                if (el.alpha_complex) warns.push(el.id + ' 透明边缘，建议在 PS 中精修蒙版');
+            } catch (e) { warns.push(el.id + ': ' + e.message); }
+        }
+        if (!made.length) return _json({ ok: 0, msg: '没有成功提取的图层' });
+
+        var grp = doc.layerSets.add();
+        grp.name = '拆分 · ' + src.name;
+        for (var m = 0; m < made.length; m++) {
+            try { made[m].move(grp, ElementPlacement.INSIDE); } catch (eM) { }
+        }
+        try { src.visible = false; } catch (eV) { }
+        try { doc.selection.deselect(); } catch (eN) { }
+
+        return _json({ ok: 1, n: made.length, group: grp.name, layers: madeNames.join('|'), warns: warns.join(' | ') });
+    });
+}

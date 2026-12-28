@@ -34,3 +34,8 @@ tools/source/asset-sizes.json
 tools/source/app.js
 tools/source/i18n.js
 tools/source/index.html
+
+# 智能拆层 QA 产物（本地测试，不提交）
+tools/qa/out_*
+tools/qa/orig_*.png
+tools/qa/u15_v2_1781x2353.png

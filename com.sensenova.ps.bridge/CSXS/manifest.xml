@@ -1,11 +1,11 @@
 ﻿<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <ExtensionManifest Version="7.0" ExtensionBundleId="com.sensenova.ps.bridge"
-    ExtensionBundleVersion="0.16.0"
+    ExtensionBundleVersion="0.16.1"
     ExtensionBundleName="SenseNovaBridge"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 
     <ExtensionList>
-        <Extension Id="com.sensenova.ps.bridge.panel" Version="0.16.0" />
+        <Extension Id="com.sensenova.ps.bridge.panel" Version="0.16.1" />
     </ExtensionList>
 
     <ExecutionEnvironment>
@@ -61,4 +61,5 @@
         </Extension>
     </DispatchInfoList>
 </ExtensionManifest>
+
 

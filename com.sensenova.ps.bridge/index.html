@@ -1,70 +1,70 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
-<title>日日新 · 生图回填</title>
+<title>鏃ユ棩鏂?路 鐢熷浘鍥炲～</title>
 <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
 <div class="app">
 
   <header class="hdr">
-    <span class="brand">日日新<b>生图回填</b></span>
+    <span class="brand">鏃ユ棩鏂?b>鐢熷浘鍥炲～</b></span>
     <span class="dot" id="dot"></span>
-    <span class="ver">v0.16.0</span>
+    <span class="ver">v0.16.1</span>
   </header>
 
   <section class="block">
     <div class="row">
       <span class="label">API Key</span>
       <span class="spacer"></span>
-      <span class="hint" id="keyState">未保存</span>
+      <span class="hint" id="keyState">鏈繚瀛?/span>
     </div>
     <input id="key" type="password" spellcheck="false" autocomplete="off" placeholder="sk-..." />
     <div class="row">
-      <button id="saveKey" class="grow">保存 Key</button>
-      <button id="testKey" class="ghost">测试</button>
-      <button id="clearKey" class="ghost">清除</button>
+      <button id="saveKey" class="grow">淇濆瓨 Key</button>
+      <button id="testKey" class="ghost">娴嬭瘯</button>
+      <button id="clearKey" class="ghost">娓呴櫎</button>
     </div>
   </section>
 
   <section class="block">
     <div class="row">
-      <span class="label">参考图</span>
+      <span class="label">鍙傝€冨浘</span>
       <span class="spacer"></span>
-      <span class="hint" id="refState">无（走文生图）</span>
+      <span class="hint" id="refState">鏃狅紙璧版枃鐢熷浘锛?/span>
     </div>
     <div class="row">
-      <button id="refSel" class="grow">取选区</button>
-      <button id="refDoc" class="grow">取整幅</button>
-      <button id="refClear" class="ghost">清除</button>
+      <button id="refSel" class="grow">鍙栭€夊尯</button>
+      <button id="refDoc" class="grow">鍙栨暣骞?/button>
+      <button id="refClear" class="ghost">娓呴櫎</button>
     </div>
     <div class="row">
-      <button id="refAdd" class="grow" title="从磁盘选择图片（可多选），用于融图/多图参考；按加入顺序送给模型">＋ 导入图片</button>
-      <button id="refAddSel" class="ghost" title="把当前选区/图层再加一张（同一文档里的另一层）">从选区加</button>
+      <button id="refAdd" class="grow" title="浠庣鐩橀€夋嫨鍥剧墖锛堝彲澶氶€夛級锛岀敤浜庤瀺鍥?澶氬浘鍙傝€冿紱鎸夊姞鍏ラ『搴忛€佺粰妯″瀷">锛?瀵煎叆鍥剧墖</button>
+      <button id="refAddSel" class="ghost" title="鎶婂綋鍓嶉€夊尯/鍥惧眰鍐嶅姞涓€寮狅紙鍚屼竴鏂囨。閲岀殑鍙︿竴灞傦級">浠庨€夊尯鍔?/button>
     </div>
     <div class="row">
-      <label class="chk" title="只导出当前选中的图层（或图层组）的像素，结果也只改它并插在它上方；其他图层不用隐藏。取消勾选则旧版做法：把可见图层拍成合成图。"><input type="checkbox" id="layerOnly" checked />仅当前图层（不拍可见合成）</label>
+      <label class="chk" title="鍙鍑哄綋鍓嶉€変腑鐨勫浘灞傦紙鎴栧浘灞傜粍锛夌殑鍍忕礌锛岀粨鏋滀篃鍙敼瀹冨苟鎻掑湪瀹冧笂鏂癸紱鍏朵粬鍥惧眰涓嶇敤闅愯棌銆傚彇娑堝嬀閫夊垯鏃х増鍋氭硶锛氭妸鍙鍥惧眰鎷嶆垚鍚堟垚鍥俱€?><input type="checkbox" id="layerOnly" checked />浠呭綋鍓嶅浘灞傦紙涓嶆媿鍙鍚堟垚锛?/label>
     </div>
     <div class="row">
-      <label class="chk" title="生成图和参考图做小块配准（抗整图缩放/平移），回填前自动对回原位置；没把握就不动。"><input type="checkbox" id="autoAlign" checked />自动对齐生成图（防接缝）</label>
+      <label class="chk" title="鐢熸垚鍥惧拰鍙傝€冨浘鍋氬皬鍧楅厤鍑嗭紙鎶楁暣鍥剧缉鏀?骞崇Щ锛夛紝鍥炲～鍓嶈嚜鍔ㄥ鍥炲師浣嶇疆锛涙病鎶婃彙灏变笉鍔ㄣ€?><input type="checkbox" id="autoAlign" checked />鑷姩瀵归綈鐢熸垚鍥撅紙闃叉帴缂濓級</label>
     </div>
-    <div class="thumb" id="refThumb"><span>有参考图时走 /images/edits，没有则走 /images/generations</span></div>
-    <div class="hint ref-hint" id="refHint" hidden>第 1 张 = 底图（回填基准），其余 = 素材；提示词里用「第一张／第二张」指代，写清楚各取什么</div>
+    <div class="thumb" id="refThumb"><span>鏈夊弬鑰冨浘鏃惰蛋 /images/edits锛屾病鏈夊垯璧?/images/generations</span></div>
+    <div class="hint ref-hint" id="refHint" hidden>绗?1 寮?= 搴曞浘锛堝洖濉熀鍑嗭級锛屽叾浣?= 绱犳潗锛涙彁绀鸿瘝閲岀敤銆岀涓€寮狅紡绗簩寮犮€嶆寚浠ｏ紝鍐欐竻妤氬悇鍙栦粈涔?/div>
   </section>
 
   <section class="block">
     <div class="row">
-      <span class="label">风格样式库</span>
+      <span class="label">椋庢牸鏍峰紡搴?/span>
       <span class="spacer"></span>
-      <span class="hint" id="styleCount">—</span>
-      <button id="styleToggle" class="ghost tiny">展开</button>
+      <span class="hint" id="styleCount">鈥?/span>
+      <button id="styleToggle" class="ghost tiny">灞曞紑</button>
     </div>
     <div class="s-body hide" id="styleBody">
-      <input id="styleSearch" class="search" type="text" spellcheck="false" placeholder="搜索风格：白底 / 奶油 / 手账 / 油画" />
+      <input id="styleSearch" class="search" type="text" spellcheck="false" placeholder="鎼滅储椋庢牸锛氱櫧搴?/ 濂舵补 / 鎵嬭处 / 娌圭敾" />
       <div class="chips" id="styleKinds"></div>
       <div class="s-grid" id="styleGrid"></div>
-      <div class="s-empty" id="styleEmpty" hidden>没有匹配的风格</div>
+      <div class="s-empty" id="styleEmpty" hidden>娌℃湁鍖归厤鐨勯鏍?/div>
       <div class="s-detail" id="styleDetail" hidden>
         <div class="s-hero">
           <img id="sdPrev" alt="" />
@@ -79,12 +79,12 @@
         <div class="chips" id="sdTexts"></div>
         <p class="s-warn" id="sdWarn" hidden></p>
         <div class="row">
-          <button id="sdFill" class="grow">填入提示词</button>
-          <button id="sdFillEn" class="ghost">EN 提示词</button>
+          <button id="sdFill" class="grow">濉叆鎻愮ず璇?/button>
+          <button id="sdFillEn" class="ghost">EN 鎻愮ず璇?/button>
         </div>
         <div class="row">
-          <button id="sdUndo" class="ghost grow" disabled>撤销填入</button>
-          <button id="sdClear" class="ghost grow">取消选择</button>
+          <button id="sdUndo" class="ghost grow" disabled>鎾ら攢濉叆</button>
+          <button id="sdClear" class="ghost grow">鍙栨秷閫夋嫨</button>
         </div>
       </div>
     </div>
@@ -92,22 +92,22 @@
 
   <section class="block">
     <div class="row">
-      <span class="label">提示词</span>
+      <span class="label">鎻愮ず璇?/span>
       <span class="hint" id="styleTag" hidden></span>
       <span class="spacer"></span>
-      <span class="hint" id="pLen">0 字</span>
+      <span class="hint" id="pLen">0 瀛?/span>
     </div>
-    <textarea id="prompt" rows="4" spellcheck="false" placeholder="描述你想要的画面，或要改成什么样…"></textarea>
+    <textarea id="prompt" rows="4" spellcheck="false" placeholder="鎻忚堪浣犳兂瑕佺殑鐢婚潰锛屾垨瑕佹敼鎴愪粈涔堟牱鈥?></textarea>
     <div class="row">
-      <button id="revPrompt" class="grow" title="用当前参考图（没有就自动导出选区/当前层）调日日新视觉模型，写出一段中文提示词">反推提示词</button>
-      <button id="expandPrompt" class="grow" title="把框里的一句话需求扩写成完整提示词（约 3–10 秒）">AI 扩写</button>
-      <button id="revUndo" class="ghost" hidden title="恢复为上一次操作前的提示词">撤销</button>
+      <button id="revPrompt" class="grow" title="鐢ㄥ綋鍓嶅弬鑰冨浘锛堟病鏈夊氨鑷姩瀵煎嚭閫夊尯/褰撳墠灞傦級璋冩棩鏃ユ柊瑙嗚妯″瀷锛屽啓鍑轰竴娈典腑鏂囨彁绀鸿瘝">鍙嶆帹鎻愮ず璇?/button>
+      <button id="expandPrompt" class="grow" title="鎶婃閲岀殑涓€鍙ヨ瘽闇€姹傛墿鍐欐垚瀹屾暣鎻愮ず璇嶏紙绾?3鈥?0 绉掞級">AI 鎵╁啓</button>
+      <button id="revUndo" class="ghost" hidden title="鎭㈠涓轰笂涓€娆℃搷浣滃墠鐨勬彁绀鸿瘝">鎾ら攢</button>
     </div>
     <div class="row" id="originRow" hidden>
-      <span class="hint">原文</span>
+      <span class="hint">鍘熸枃</span>
       <span class="spacer"></span>
-      <span class="chip" id="originToggle">对照</span>
-      <span class="chip" id="originRestore">恢复原文</span>
+      <span class="chip" id="originToggle">瀵圭収</span>
+      <span class="chip" id="originRestore">鎭㈠鍘熸枃</span>
     </div>
     <div class="prompt-origin" id="originBox" hidden></div>
     <div class="chips" id="presets"></div>
@@ -115,111 +115,111 @@
 
   <section class="block" id="copyBlock" hidden>
     <div class="row">
-      <span class="label">海报文案</span>
+      <span class="label">娴锋姤鏂囨</span>
       <span class="spacer"></span>
-      <span class="hint">改这里自动替换提示词里的 [占位符]</span>
+      <span class="hint">鏀硅繖閲岃嚜鍔ㄦ浛鎹㈡彁绀鸿瘝閲岀殑 [鍗犱綅绗</span>
     </div>
-    <input id="copyMain" class="search" type="text" spellcheck="false" placeholder="主标题，例如：秦岭丰收季" />
-    <input id="copySub" class="search" type="text" spellcheck="false" placeholder="副标题，例如：源自上古泰国 · 商五马古方" />
-    <input id="copySell" class="search" type="text" spellcheck="false" placeholder="卖点，用、分隔，例如：只取23-29岁果树、历经996道工序" />
+    <input id="copyMain" class="search" type="text" spellcheck="false" placeholder="涓绘爣棰橈紝渚嬪锛氱Е宀赴鏀跺" />
+    <input id="copySub" class="search" type="text" spellcheck="false" placeholder="鍓爣棰橈紝渚嬪锛氭簮鑷笂鍙ゆ嘲鍥?路 鍟嗕簲椹彜鏂? />
+    <input id="copySell" class="search" type="text" spellcheck="false" placeholder="鍗栫偣锛岀敤銆佸垎闅旓紝渚嬪锛氬彧鍙?3-29宀佹灉鏍戙€佸巻缁?96閬撳伐搴? />
   </section>
 
   <section class="block">
     <div class="row">
-      <span class="label">比例</span>
+      <span class="label">姣斾緥</span>
       <span class="spacer"></span>
-      <span class="hint" id="ratioHint">自动</span>
+      <span class="hint" id="ratioHint">鑷姩</span>
     </div>
     <div class="chips" id="ratios"></div>
     <div class="row">
-      <span class="label">清晰度</span>
+      <span class="label">娓呮櫚搴?/span>
       <span class="spacer"></span>
       <span class="chips inline" id="sizes"></span>
     </div>
     <div class="row wide">
-      <label class="chk"><input type="checkbox" id="stretch" checked />拉伸铺满</label>
-      <label class="chk"><input type="checkbox" id="wm" />加水印</label>
-      <label class="chk" title="生成前先用对话模型把短提示词扩写成完整描述（约 3–10 秒）；超过 300 字的提示词会跳过"><input type="checkbox" id="aiExpand" />生成前 AI 扩写</label>
-      <label class="chk" title="给回填层加 0.5px 柔化 + 1.5% 颗粒，贴近实拍质感；落成智能滤镜，可随时关"><input type="checkbox" id="matchTex" checked />质感匹配</label>
+      <label class="chk"><input type="checkbox" id="stretch" checked />鎷変几閾烘弧</label>
+      <label class="chk"><input type="checkbox" id="wm" />鍔犳按鍗?/label>
+      <label class="chk" title="鐢熸垚鍓嶅厛鐢ㄥ璇濇ā鍨嬫妸鐭彁绀鸿瘝鎵╁啓鎴愬畬鏁存弿杩帮紙绾?3鈥?0 绉掞級锛涜秴杩?300 瀛楃殑鎻愮ず璇嶄細璺宠繃"><input type="checkbox" id="aiExpand" />鐢熸垚鍓?AI 鎵╁啓</label>
+      <label class="chk" title="缁欏洖濉眰鍔?0.5px 鏌斿寲 + 1.5% 棰楃矑锛岃创杩戝疄鎷嶈川鎰燂紱钀芥垚鏅鸿兘婊ら暅锛屽彲闅忔椂鍏?><input type="checkbox" id="matchTex" checked />璐ㄦ劅鍖归厤</label>
     </div>
   </section>
 
   <section class="block">
     <div class="row">
-      <span class="label">回填区</span>
+      <span class="label">鍥炲～鍖?/span>
       <span class="spacer"></span>
-      <b id="fillInfo" class="mono">未就绪</b>
+      <b id="fillInfo" class="mono">鏈氨缁?/b>
     </div>
     <div class="row">
-      <span class="label">边缘羽化</span>
+      <span class="label">杈圭紭缇藉寲</span>
       <input id="feather" class="num" type="number" min="0" max="80" step="2" value="0" />
-      <span class="hint">px · 0 = 硬边</span>
+      <span class="hint">px 路 0 = 纭竟</span>
     </div>
     <div class="row">
-      <label class="chk" title="出图后让视觉模型检查画面文字，发现错字/糊字就带修正意见重新生成一次（多消耗 1 次出图）"><input type="checkbox" id="selfFix" />生成后自检修正</label>
+      <label class="chk" title="鍑哄浘鍚庤瑙嗚妯″瀷妫€鏌ョ敾闈㈡枃瀛楋紝鍙戠幇閿欏瓧/绯婂瓧灏卞甫淇鎰忚閲嶆柊鐢熸垚涓€娆★紙澶氭秷鑰?1 娆″嚭鍥撅級"><input type="checkbox" id="selfFix" />鐢熸垚鍚庤嚜妫€淇</label>
     </div>
-    <button id="run" class="primary big">生成并回填</button>
-    <button id="fixRedraw" class="ghost" disabled title="拿上一版成图当底稿：视觉模型对照原提示词挑文字错误 → 带纠错指令调 /images/edits 重绘 → 新建图层供对比">海报纠错重绘（对上一版）</button>
+    <button id="run" class="primary big">鐢熸垚骞跺洖濉?/button>
+    <button id="fixRedraw" class="ghost" disabled title="鎷夸笂涓€鐗堟垚鍥惧綋搴曠锛氳瑙夋ā鍨嬪鐓у師鎻愮ず璇嶆寫鏂囧瓧閿欒 鈫?甯︾籂閿欐寚浠よ皟 /images/edits 閲嶇粯 鈫?鏂板缓鍥惧眰渚涘姣?>娴锋姤绾犻敊閲嶇粯锛堝涓婁竴鐗堬級</button>
     <div class="row">
-      <button id="runCancel" class="ghost grow" disabled title="中断本次请求，不执行回填">取消</button>
-      <button id="runView" class="ghost grow" disabled title="按 1:1 原尺寸查看本次生成的图">查看原尺寸</button>
-      <button id="runExport" class="ghost grow" disabled title="把本次生成的图另存为 PNG">导出</button>
+      <button id="runCancel" class="ghost grow" disabled title="涓柇鏈璇锋眰锛屼笉鎵ц鍥炲～">鍙栨秷</button>
+      <button id="runView" class="ghost grow" disabled title="鎸?1:1 鍘熷昂瀵告煡鐪嬫湰娆＄敓鎴愮殑鍥?>鏌ョ湅鍘熷昂瀵?/button>
+      <button id="runExport" class="ghost grow" disabled title="鎶婃湰娆＄敓鎴愮殑鍥惧彟瀛樹负 PNG">瀵煎嚭</button>
     </div>
   </section>
 
   <section class="block" id="smartSplit">
     <div class="row">
-      <span class="label">智能拆层（先看轮廓再提取）</span>
+      <span class="label">鏅鸿兘鎷嗗眰锛堝厛鐪嬭疆寤撳啀鎻愬彇锛?/span>
       <span class="spacer"></span>
-      <span class="hint" id="ssState">—</span>
+      <span class="hint" id="ssState">鈥?/span>
     </div>
     <div class="row">
-      <label class="chk" title="商品保持完整：瓶身+瓶塞+标签+瓶内液体作为一个整体提取"><input type="radio" name="ssMode" id="ssModeComplete" checked />完整商品</label>
-      <label class="chk" title="额外拆分 part_of / component_mode_only 标记的内部组件（玻璃/油液/标签/瓶塞…）"><input type="radio" name="ssMode" id="ssModeComponent" />组件模式</label>
+      <label class="chk" title="鍟嗗搧淇濇寔瀹屾暣锛氱摱韬?鐡跺+鏍囩+鐡跺唴娑蹭綋浣滀负涓€涓暣浣撴彁鍙?><input type="radio" name="ssMode" id="ssModeComplete" checked />瀹屾暣鍟嗗搧</label>
+      <label class="chk" title="棰濆鎷嗗垎 part_of / component_mode_only 鏍囪鐨勫唴閮ㄧ粍浠讹紙鐜荤拑/娌规恫/鏍囩/鐡跺鈥︼級"><input type="radio" name="ssMode" id="ssModeComponent" />缁勪欢妯″紡</label>
       <span class="spacer"></span>
-      <label class="chk" title="在画布和 PS 预览层上显示元素名称/ID"><input type="checkbox" id="ssLabels" checked />标签</label>
+      <label class="chk" title="鍦ㄧ敾甯冨拰 PS 棰勮灞備笂鏄剧ず鍏冪礌鍚嶇О/ID"><input type="checkbox" id="ssLabels" checked />鏍囩</label>
     </div>
     <div class="row">
-      <button id="ssAnalyze" class="primary grow" title="SenseNova 6.9 Flash 视觉分析：阶段1识别元素 → 阶段2规划多边形轮廓 → Photoshop 打开轮廓预览文档（不改原图）">识别并预览轮廓</button>
-      <button id="ssCancel" class="ghost" disabled title="关闭「轮廓预览」文档，丢弃未确认的修改">取消预览</button>
+      <button id="ssAnalyze" class="primary grow" title="SenseNova 6.9 Flash 瑙嗚鍒嗘瀽锛氶樁娈?璇嗗埆鍏冪礌 鈫?闃舵2瑙勫垝澶氳竟褰㈣疆寤?鈫?Photoshop 鎵撳紑杞粨棰勮鏂囨。锛堜笉鏀瑰師鍥撅級">璇嗗埆骞堕瑙堣疆寤?/button>
+      <button id="ssCancel" class="ghost" disabled title="鍏抽棴銆岃疆寤撻瑙堛€嶆枃妗ｏ紝涓㈠純鏈‘璁ょ殑淇敼">鍙栨秷棰勮</button>
     </div>
     <div class="ss-canvas-wrap" id="ssCanvasWrap" hidden>
       <canvas id="ssCanvas" width="300" height="300"></canvas>
       <div class="ss-tools">
-        <button id="ssUndo" class="ghost tiny" disabled>撤销</button>
-        <button id="ssRedo" class="ghost tiny" disabled>重做</button>
-        <span class="hint">点选元素 · 拖顶点移动 · 双击边加点 · 右键顶点删点 · Alt+点击边加点</span>
+        <button id="ssUndo" class="ghost tiny" disabled>鎾ら攢</button>
+        <button id="ssRedo" class="ghost tiny" disabled>閲嶅仛</button>
+        <span class="hint">鐐归€夊厓绱?路 鎷栭《鐐圭Щ鍔?路 鍙屽嚮杈瑰姞鐐?路 鍙抽敭椤剁偣鍒犵偣 路 Alt+鐐瑰嚮杈瑰姞鐐?/span>
       </div>
     </div>
     <div class="ss-list" id="ssList"></div>
     <div class="row">
-      <span class="label">边缘羽化</span>
+      <span class="label">杈圭紭缇藉寲</span>
       <input id="ssFeather" class="num" type="number" min="0" max="40" step="1" value="0" />
-      <span class="hint">px · 0 = 硬边</span>
+      <span class="hint">px 路 0 = 纭竟</span>
       <span class="spacer"></span>
-      <button id="ssExtract" class="primary" disabled title="只有点这里才会按确认后的多边形从原图提取像素、建透明图层与蒙版">确认提取</button>
+      <button id="ssExtract" class="primary" disabled title="鍙湁鐐硅繖閲屾墠浼氭寜纭鍚庣殑澶氳竟褰粠鍘熷浘鎻愬彇鍍忕礌銆佸缓閫忔槑鍥惧眰涓庤挋鐗?>纭鎻愬彇</button>
     </div>
-    <div class="hint">阶段：识别 → 轮廓规划 → PS 预览 → 勾选/修点 → 确认提取。轮廓只是规划线，不是 Mask；玻璃、液体、水彩软边等透明边缘需在 PS 里用选区/蒙版精修。默认不拆商品内部组件。</div>
+    <div class="hint">闃舵锛氳瘑鍒?鈫?杞粨瑙勫垝 鈫?PS 棰勮 鈫?鍕鹃€?淇偣 鈫?纭鎻愬彇銆傝疆寤撳彧鏄鍒掔嚎锛屼笉鏄?Mask锛涚幓鐠冦€佹恫浣撱€佹按褰╄蒋杈圭瓑閫忔槑杈圭紭闇€鍦?PS 閲岀敤閫夊尯/钂欑増绮句慨銆傞粯璁や笉鎷嗗晢鍝佸唴閮ㄧ粍浠躲€?/div>
   </section>
 
   <section class="block">
     <div class="row">
-      <span class="label">图像到图层</span>
+      <span class="label">鍥惧儚鍒板浘灞?/span>
       <span class="spacer"></span>
-      <span class="hint" id="splitState">—</span>
+      <span class="hint" id="splitState">鈥?/span>
     </div>
     <div class="row">
-      <button id="splitLayers" class="grow" title="用视觉模型识别画面元素，按元素切层、命名、按层级归组（快，适合纯色背景/边界清晰的图）">像素提取拆层</button>
-      <button id="splitRebuild" class="grow" title="逆向还原 AI 场景底（一次出图补全遮挡），用 Photoshop 原生 AI 分割提取商品/图标，文字建可编辑文字图层（适合复杂 AI 生成海报）">AI 重构拆层</button>
+      <button id="splitLayers" class="grow" title="鐢ㄨ瑙夋ā鍨嬭瘑鍒敾闈㈠厓绱狅紝鎸夊厓绱犲垏灞傘€佸懡鍚嶃€佹寜灞傜骇褰掔粍锛堝揩锛岄€傚悎绾壊鑳屾櫙/杈圭晫娓呮櫚鐨勫浘锛?>鍍忕礌鎻愬彇鎷嗗眰</button>
+      <button id="splitRebuild" class="grow" title="閫嗗悜杩樺師 AI 鍦烘櫙搴曪紙涓€娆″嚭鍥捐ˉ鍏ㄩ伄鎸★級锛岀敤 Photoshop 鍘熺敓 AI 鍒嗗壊鎻愬彇鍟嗗搧/鍥炬爣锛屾枃瀛楀缓鍙紪杈戞枃瀛楀浘灞傦紙閫傚悎澶嶆潅 AI 鐢熸垚娴锋姤锛?>AI 閲嶆瀯鎷嗗眰</button>
     </div>
-    <div class="hint">像素提取快、保真，复杂背景易失效；AI 重构先还原场景底，PS 原生 AI 抠主体/图标、文字建可编辑文字图层，产品层标注后请自行替换为实拍图（约 15 秒出图）</div>
+    <div class="hint">鍍忕礌鎻愬彇蹇€佷繚鐪燂紝澶嶆潅鑳屾櫙鏄撳け鏁堬紱AI 閲嶆瀯鍏堣繕鍘熷満鏅簳锛孭S 鍘熺敓 AI 鎶犱富浣?鍥炬爣銆佹枃瀛楀缓鍙紪杈戞枃瀛楀浘灞傦紝浜у搧灞傛爣娉ㄥ悗璇疯嚜琛屾浛鎹负瀹炴媿鍥撅紙绾?15 绉掑嚭鍥撅級</div>
   </section>
 
-  <footer class="status" id="status">正在连接 Photoshop…</footer>
+  <footer class="status" id="status">姝ｅ湪杩炴帴 Photoshop鈥?/footer>
 </div>
 <div id="viewer" hidden>
-  <img id="viewerImg" alt="生成结果原尺寸" />
-  <div class="viewer-hint">1:1 原尺寸 · 点击任意处关闭</div>
+  <img id="viewerImg" alt="鐢熸垚缁撴灉鍘熷昂瀵? />
+  <div class="viewer-hint">1:1 鍘熷昂瀵?路 鐐瑰嚮浠绘剰澶勫叧闂?/div>
 </div>
 <script src="./styles/catalog-styles.js"></script>
 <script src="./splitter.js"></script>
@@ -227,3 +227,4 @@
 <script src="./panel.js"></script>
 </body>
 </html>
+

@@ -39,3 +39,6 @@ tools/source/index.html
 tools/qa/out_*
 tools/qa/orig_*.png
 tools/qa/u15_v2_1781x2353.png
+
+# 本地交接
+交接.md

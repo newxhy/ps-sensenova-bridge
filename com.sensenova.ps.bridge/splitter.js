@@ -4,6 +4,8 @@
    可在 Node 下 require 做单元测试，也可在面板里作为 window.SNBSplitter 使用
    ============================================================ */
 (function (root, factory) {
+  // CEP 面板开了 --enable-nodejs，页面里也有 module/exports；优先挂到 window，避免误走 CommonJS 分支
+  if (typeof window !== 'undefined' && window) { window.SNBSplitter = factory(); return; }
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.SNBSplitter = factory();
 })(typeof self !== 'undefined' ? self : this, function () {

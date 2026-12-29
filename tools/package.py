@@ -29,8 +29,11 @@ def main():
     files = []
     for name in ("LICENSE", "README.md", "安装.bat"):
         files.append((os.path.join(ROOT, name), name))
-    for base, _, names in os.walk(EXT):
+    for base, dirs, names in os.walk(EXT):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
         for n in names:
+            if n.endswith(".pyc"):
+                continue
             full = os.path.join(base, n)
             rel = os.path.relpath(full, ROOT).replace("\\", "/")
             files.append((full, rel))

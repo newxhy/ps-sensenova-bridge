@@ -4,6 +4,8 @@
    所有函数返回字符串（JSON 或状态码），供面板 evalScript 调用
    ============================================================ */
 
+var HOST_VER = '0.16.18';
+
 function _jstr(s) {
     return '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')
         .replace(/\r/g, '').replace(/\n/g, '\\n') + '"';
@@ -512,7 +514,7 @@ function psAITrySelect(doc, mode, box) {
         r.putProperty(stringIDToTypeID('channel'), stringIDToTypeID('selection'));
         d.putReference(stringIDToTypeID('null'), r);
         var s = new ActionDescriptor();
-        var pad = 0.06 * Math.max(box[2], box[3]);
+        var pad = 0.03 * Math.max(box[2], box[3]);
         s.putUnitDouble(stringIDToTypeID('top'), stringIDToTypeID('pixelsUnit'), Math.max(0, box[1] - pad));
         s.putUnitDouble(stringIDToTypeID('left'), stringIDToTypeID('pixelsUnit'), Math.max(0, box[0] - pad));
         s.putUnitDouble(stringIDToTypeID('bottom'), stringIDToTypeID('pixelsUnit'), Math.min(H, box[1] + box[3] + pad));
@@ -529,15 +531,21 @@ function psAITrySelect(doc, mode, box) {
     var total = W * H;
     var before = psAISelPixels(doc);
     if (before < 32 || before > total * 0.96) return 0;
-    psAIIntersectBox(doc, box, 0.02);
+    psAIIntersectBox(doc, box, 0.015);
     var after = psAISelPixels(doc);
     if (after < 32 || after > total * 0.96) return 0;
+    // autoCutout 是整图「主体」分割：只有当它确实落在本元素的 bbox 里（覆盖 bbox 一定比例）才算数，
+    // 否则（例如图标/次要商品，主体其实是别的东西）直接判失败，交给 box 提示的 objectSelection
+    if (mode === 'autoCutout') {
+        var need = Math.max(32, 0.12 * box[2] * box[3]);
+        if (after < need) return 0;
+    }
     return after;
 }
 
 function psAIExtract(doc, srcLayer, it, idx) {
     var box = it.box, mode = null, px = 0;
-    var order = ['objectSelection', 'autoCutout'];
+    var order = ['autoCutout', 'objectSelection'];
     for (var m = 0; m < order.length; m++) {
         try {
             px = psAITrySelect(doc, order[m], box);
@@ -669,8 +677,22 @@ function _findPreviewDoc() {
 
 function _polyPx(poly, W, H) {
     var out = [];
-    for (var i = 0; i < poly.length; i++) out.push([poly[i][0] / 1000 * W, poly[i][1] / 1000 * H]);
+    for (var i = 0; i < poly.length; i++) {
+        var x = Number(poly[i][0]), y = Number(poly[i][1]);
+        if (!isFinite(x) || !isFinite(y)) throw new Error('轮廓顶点不是数字');
+        out.push([Math.max(0, Math.min(W, x / 1000 * W)), Math.max(0, Math.min(H, y / 1000 * H))]);
+    }
     return out;
+}
+
+// 0-1000 归一化 bbox → 画布内矩形选区（蒙版链路的最终兜底，保证每个识别元素都有独立图层）
+function _selectBBox(doc, bbox, W, H) {
+    if (!bbox || bbox.length !== 4) throw new Error('缺少 bbox');
+    var x1 = Math.max(0, Math.min(W - 1, Number(bbox[0]) / 1000 * W));
+    var y1 = Math.max(0, Math.min(H - 1, Number(bbox[1]) / 1000 * H));
+    var x2 = Math.max(x1 + 1, Math.min(W, Number(bbox[2]) / 1000 * W));
+    var y2 = Math.max(y1 + 1, Math.min(H, Number(bbox[3]) / 1000 * H));
+    doc.selection.select([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], SelectionType.REPLACE, 0, true);
 }
 
 function _drawOutlineLayer(doc, el) {
@@ -817,9 +839,10 @@ function extractElementsFromOutlines(payloadJson) {
         for (var i = 0; i < els.length; i++) {
             var el = els[i];
             if (!el.polygon_outline || el.polygon_outline.length < 3) continue;
+            var nl = null;
             try {
                 doc.activeLayer = src;
-                var nl = src.duplicate();
+                nl = src.duplicate();
                 doc.activeLayer = nl;
                 var pts = _polyPx(el.polygon_outline, W, H);
                 doc.selection.select(pts, SelectionType.REPLACE, 0, true);
@@ -837,9 +860,14 @@ function extractElementsFromOutlines(payloadJson) {
                 made.push(nl);
                 madeNames.push(String(el.id));
                 if (el.alpha_complex) warns.push(el.id + ' 透明边缘，建议在 PS 中精修蒙版');
-            } catch (e) { warns.push(el.id + ': ' + e.message); }
+            } catch (e) {
+                // 失败时必须删掉未加蒙版的整图副本，否则组里会混进一张完整原图
+                if (nl) { try { nl.remove(); } catch (eR) { } }
+                try { doc.selection.deselect(); } catch (eD2) { }
+                warns.push(el.id + ': ' + e.message);
+            }
         }
-        if (!made.length) return _json({ ok: 0, msg: '没有成功提取的图层' });
+        if (!made.length) return _json({ ok: 0, msg: '没有成功提取的图层；' + warns.join(' | ') });
 
         var grp = doc.layerSets.add();
         grp.name = '拆分 · ' + src.name;
@@ -850,5 +878,228 @@ function extractElementsFromOutlines(payloadJson) {
         try { doc.selection.deselect(); } catch (eN) { }
 
         return _json({ ok: 1, n: made.length, group: grp.name, layers: madeNames.join('|'), warns: warns.join(' | ') });
+    });
+}
+
+/* ===== v0.16.4：像素蒙版回写（BiRefNet-lite / U1.6 背景）=====
+   mask_path 为全画布同尺寸的 RGBA PNG（白色 RGB + 软 alpha）。
+   蒙版通过「载入选区 = 图层透明度」取得，保留 0-255 灰度软边；
+   主体像素完全来自源图层副本，零重绘、零位移。 */
+
+function _selectionFromLayerTransparency() {
+    // 标准「载入图层透明度为选区」：null 目标是 Chnl/fsel（选区），T 是来源引用（当前图层 Trsp）
+    var d = new ActionDescriptor();
+    var r = new ActionReference();
+    r.putProperty(charIDToTypeID('Chnl'), charIDToTypeID('fsel'));
+    d.putReference(charIDToTypeID('null'), r);
+    var src = new ActionReference();
+    src.putEnumerated(charIDToTypeID('Chnl'), charIDToTypeID('Chnl'), charIDToTypeID('Trsp'));
+    src.putEnumerated(charIDToTypeID('Lyr '), charIDToTypeID('Ordn'), charIDToTypeID('Trgt'));
+    d.putReference(charIDToTypeID('T   '), src);
+    try { executeAction(stringIDToTypeID('set'), d, DialogModes.NO); }
+    catch (eD) {
+        // DOM 回退：从当前图层透明度载入选区
+        app.activeDocument.selection.load(app.activeDocument.activeLayer, SelectionType.REPLACE);
+    }
+}
+
+function _placeFullCanvas(doc, path, name, W, H) {
+    var f = new File(path);
+    if (!f.exists) throw new Error('文件不存在: ' + path);
+    var mw = 0, mh = 0, l = null;
+    var md = app.open(f);
+    try {
+        mw = md.width.as('px'); mh = md.height.as('px');
+        // 与 placeImage 已实机验收的跨文档复制方式一致：必须带 ElementPlacement，并在关闭源文档后显式切回目标文档
+        l = md.activeLayer.duplicate(doc, ElementPlacement.PLACEATBEGINNING);
+    } finally {
+        try { md.close(SaveOptions.DONOTSAVECHANGES); } catch (eC) { }
+    }
+    if (!l) throw new Error('没有可贴入的图层');
+    app.activeDocument = doc;
+    doc.activeLayer = l;
+    // RGB 无 alpha 的 PNG 打开是背景层，不解锁会导致后续移动/选区报「内部错误 / 非法参数」
+    try { l.isBackgroundLayer = false; } catch (eB) { }
+    if (Math.abs(mw - W) > 0.5 || Math.abs(mh - H) > 0.5) {
+        l.resize(W / mw * 100, H / mh * 100, AnchorPosition.TOPLEFT);
+    }
+    l.name = name;
+    return l;
+}
+
+// payload: {docId,srcLayerId,srcLayerName,bgPath,elements:[{id,name,mask_path,feather,textLayer?,text?,style?,color?,x?,y?,w?,h?,psAI?,bbox?}]}
+function extractElementsWithMasks(payloadJson) {
+    return _wrap(function () {
+        var payload = null;
+        try { payload = eval('(' + payloadJson + ')'); } catch (e0) { payload = null; }
+        if (!payload || !payload.elements || !payload.elements.length) {
+            return _json({ ok: 0, msg: '没有确认要提取的元素' });
+        }
+        var doc = _findDocById(payload.docId);
+        if (!doc) return _json({ ok: 0, msg: '找不到原文档（可能已关闭或已切换）' });
+        app.activeDocument = doc;
+        var src = null;
+        if (payload.srcLayerId) { try { src = _findLayerById(doc, payload.srcLayerId); } catch (e1) { } }
+        if (!src && payload.srcLayerName) {
+            for (var li = 0; li < doc.layers.length; li++) {
+                if (String(doc.layers[li].name) === String(payload.srcLayerName)) { src = doc.layers[li]; break; }
+            }
+        }
+        if (!src) { try { src = doc.activeLayer; } catch (e2) { } }
+        if (!src) return _json({ ok: 0, msg: '没有可提取的源图层' });
+
+        var W = doc.width.as('px'), H = doc.height.as('px');
+        var made = [], warns = [], aiLog = [], textLog = [], bgLayer = null, els = payload.elements;
+        if (payload.bgPath) {
+            try {
+                bgLayer = _placeFullCanvas(doc, payload.bgPath, '背景·U1.6重构', W, H);
+                try {
+                    var bottom = doc.layers[doc.layers.length - 1];
+                    if (bottom !== bgLayer) bgLayer.move(bottom, ElementPlacement.PLACEAFTER);
+                } catch (eMove) { /* 已放置成功，移动失败不影响背景层本身 */ }
+            } catch (eB) { warns.push('背景放置失败: ' + eB.message); }
+        } else if (!payload.hasBgElement) {
+            // 「底：保留原图」且没有单独拆出背景类元素时，复制原图垫底，避免前景层下有透明窟窿
+            try {
+                bgLayer = src.duplicate();
+                bgLayer.name = '背景·原图保留';
+                var bottom2 = doc.layers[doc.layers.length - 1];
+                if (bottom2 !== bgLayer) bgLayer.move(bottom2, ElementPlacement.PLACEAFTER);
+            } catch (eBK) { warns.push('原图底放置失败: ' + eBK.message); }
+        }
+        for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            if (!el.mask_path && !el.textLayer && !el.bbox) continue;
+            var tmp = null, nl = null;
+            // 可编辑文字图层：印刷体直接用 PS 活字，失败自动回退原像素矩形蒙版
+            if (el.textLayer) {
+                try {
+                    var tl = makeSplitTextLayer(doc, el);
+                    tl.name = String(el.id) + ' · ' + String(el.name || tl.name);
+                    made.push(tl);
+                    textLog.push(el.id);
+                    continue;
+                } catch (eT) {
+                    warns.push('文字层「' + el.name + '」建活字失败，已回退原像素: ' + eT.message);
+                    el.textLayer = false;
+                }
+            }
+            // PS 原生 AI 分割兜底（深色反光/低对比/显著性异常）：选区直接转图层蒙版，零重绘
+            if (el.psAI && el.psAIOnly && el.bbox && el.bbox.length === 4) {
+                try {
+                    app.activeDocument = doc;
+                    var bb = el.bbox;
+                    var aiBox = [bb[0] / 1000 * W, bb[1] / 1000 * H,
+                                 (bb[2] - bb[0]) / 1000 * W, (bb[3] - bb[1]) / 1000 * H];
+                    var aiPx = 0, aiMode = '', aiOrder = ['autoCutout', 'objectSelection'];
+                    for (var m = 0; m < aiOrder.length; m++) {
+                        try {
+                            aiPx = psAITrySelect(doc, aiOrder[m], aiBox);
+                            if (aiPx >= 32) { aiMode = aiOrder[m]; break; }
+                        } catch (eM) { }
+                    }
+                    if (aiPx >= 32) {
+                        doc.activeLayer = src;
+                        nl = src.duplicate();
+                        doc.activeLayer = nl;
+                        var fAI = Number(el.feather || payload.feather || 0);
+                        if (fAI > 0) { try { doc.selection.feather(fAI); } catch (eFA) { } }
+                        _maskFromSelection();
+                        try { doc.selection.deselect(); } catch (eDA) { }
+                        nl.name = String(el.id) + ' · ' + String(el.name);
+                        made.push(nl);
+                        aiLog.push(el.id + ':' + aiMode);
+                        continue;
+                    }
+                    warns.push(el.id + ' PS AI 无有效选区，已用 BiRefNet 蒙版');
+                } catch (eAI) {
+                    warns.push(el.id + ' PS AI 失败，已用 BiRefNet 蒙版: ' + eAI.message);
+                }
+                try { doc.selection.deselect(); } catch (eAD) { }
+            }
+            if (!el.mask_path) throw new Error('无蒙版文件，走矩形兜底');
+            var stage = 'prepare';
+            try {
+                app.activeDocument = doc;
+                doc.activeLayer = src;
+                stage = 'duplicate';
+                nl = src.duplicate();
+                doc.activeLayer = nl;
+                stage = 'placeMask';
+                tmp = _placeFullCanvas(doc, el.mask_path, '__tmp_mask__', W, H);
+                doc.activeLayer = tmp;
+                stage = 'loadTransparency';
+                _selectionFromLayerTransparency();
+                tmp.remove(); tmp = null;
+                doc.activeLayer = nl;
+                var f = Number(el.feather || payload.feather || 0);
+                if (f > 0) { try { doc.selection.feather(f); } catch (eF) { } }
+                stage = 'makeMask';
+                _maskFromSelection();
+                try { doc.selection.deselect(); } catch (eD) { }
+                nl.name = String(el.id) + ' · ' + String(el.name);
+                made.push(nl);
+            } catch (e) {
+                warns.push(el.id + '[' + stage + ']: ' + e.message);
+                if (tmp) { try { tmp.remove(); } catch (eT) { } }
+                if (nl) { try { nl.remove(); } catch (eN) { } }
+                try { doc.selection.deselect(); } catch (eX) { }
+                // 蒙版链路失败时，用 bbox 原像素矩形兜底：识别多少元素就落多少层，绝不留整图副本
+                if (el.bbox && el.bbox.length === 4) {
+                    var rStage = 'rectFallback';
+                    var rnl = null;
+                    try {
+                        app.activeDocument = doc;
+                        doc.activeLayer = src;
+                        rnl = src.duplicate();
+                        doc.activeLayer = rnl;
+                        _selectBBox(doc, el.bbox, W, H);
+                        var fr = Number(el.feather || payload.feather || 0);
+                        if (fr > 0) { try { doc.selection.feather(fr); } catch (eFR) { } }
+                        _maskFromSelection();
+                        try { doc.selection.deselect(); } catch (eDR) { }
+                        rnl.name = String(el.id) + ' · ' + String(el.name);
+                        made.push(rnl);
+                        warns.push(el.id + ' 已用原像素矩形兜底');
+                    } catch (eR2) {
+                        if (rnl) { try { rnl.remove(); } catch (eRR) { } }
+                        try { doc.selection.deselect(); } catch (eDR2) { }
+                        warns.push(el.id + '[' + rStage + ']: ' + eR2.message);
+                    }
+                }
+            }
+        }
+        if (!made.length) {
+            if (bgLayer) { try { bgLayer.remove(); } catch (eBG) { } }
+            return _json({ ok: 0, msg: '没有成功提取的图层；' + warns.join(' | ') });
+        }
+
+        var grp = doc.layerSets.add();
+        grp.name = '拆分 · ' + src.name;
+        for (var m = 0; m < made.length; m++) {
+            try { made[m].move(grp, ElementPlacement.INSIDE); } catch (eM) { }
+        }
+        // 收尾守护：拆分组合与每个子层强制可见；只隐藏真正的原始源图层（若是组/已被移进组则不碰）
+        var srcId = -1;
+        try { srcId = src.id; } catch (eSid) { }
+        try { grp.visible = true; } catch (eV0) { }
+        for (var v = 0; v < made.length; v++) { try { made[v].visible = true; } catch (eV1) { } }
+        try {
+            if (src && src.typename === 'ArtLayer' && srcId !== grp.id && src.id !== grp.id) src.visible = false;
+        } catch (eV) { }
+        if (bgLayer && bgLayer.id !== grp.id) { try { bgLayer.visible = true; } catch (eV2) { } }
+        try { doc.activeLayer = grp; } catch (eAL) { }
+        try { doc.selection.deselect(); } catch (eZ) { }
+        var namesMade = [];
+        for (var n = 0; n < made.length; n++) namesMade.push(made[n].name);
+        return _json({
+            ok: 1, n: made.length, group: grp.name,
+            bg: bgLayer ? bgLayer.name : '',
+            layers: namesMade.join('|'),
+            ai: aiLog.join(' | '),
+            text: textLog.join(' | '),
+            warns: warns.join(' | '),
+            dbg: 'src=' + (src ? (src.name + '/' + src.typename + '/v' + src.visible) : 'null') + ' grpV=' + grp.visible
+        });
     });
 }

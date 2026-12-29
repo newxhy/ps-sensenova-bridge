@@ -61,7 +61,7 @@
     sizeClass: '2K',
     sizeMode: 'fit',
     aiExpand: false,     // 生成前先用对话模型扩写短提示词
-    matchTex: true,
+    matchTex: false,
     stretch: true,
     watermark: false,
     busy: false,
@@ -2388,7 +2388,7 @@
       if (!r || !r.ok) throw new Error('放置图层失败：' + String(raw).slice(0, 120));
       if (r.ai) logLine('ps ai ' + r.ai);
       if (r.warns) logLine('split warn ' + r.warns);
-      $('splitState').textContent = r.n + ' 层';
+      if ($('splitState')) $('splitState').textContent = r.n + ' 层';
       logLine('split ok ' + r.n + ' layers in ' + r.group);
       setStatus('已拆成 ' + r.n + ' 层（' + matted + ' 层透明底）· 组「' + r.group + '」', 'ok');
       refreshInfo();
@@ -2873,19 +2873,25 @@
       return;
     }
 
-    // 每次面板加载都重新 eval host.jsx：插件更新后 ExtendScript 全局可能还留着旧函数
+    // 每次面板加载都强制重新 eval host.jsx，并核对版本：
+    // ExtendScript 全局会残留旧函数，若 eval 失败必须显式暴露，否则会继续跑旧提取代码报「非法参数」
     var ext = '';
     try { ext = String(window.__adobe_cep__.getSystemPath('extension')).replace(/\\/g, '/'); } catch (e) { }
+    var HOST_EXPECT = '0.16.18';
     if (ext) {
       EXT = ext;
-      await hostEval('$.evalFile(File(' + JSON.stringify(ext + '/host.jsx') + '))', 20000);
+      var evRet = await hostEval('$.evalFile(File(' + JSON.stringify(ext + '/host.jsx') + '))', 20000);
+      try { logLine('host eval: ' + String(evRet).slice(0, 160)); } catch (eL) { }
     }
     var probe = await hostEval('typeof getInfo', 6000);
-    if (probe !== 'function') {
-      setStatus('host.jsx 没加载上：确认插件目录里有这个文件', 'bad');
+    var hVer = await hostEval('(typeof HOST_VER !== "undefined") ? HOST_VER : "old"', 6000);
+    if (probe !== 'function' || String(hVer).replace(/^ERR:/, '') !== HOST_EXPECT) {
+      setStatus('host.jsx 未刷新（当前 ' + hVer + '，需要 ' + HOST_EXPECT + '）：请关闭插件面板重开，或重启 Photoshop', 'bad');
       setDot('bad');
+      try { logLine('host version mismatch: ' + hVer + ' != ' + HOST_EXPECT); } catch (eL2) { }
       return;
     }
+    try { logLine('host ready v' + hVer); } catch (eL3) { }
 
     var td = await hostEval('tempDir()', 6000);
     if (/^ERR/.test(td)) { setStatus('临时目录创建失败：' + td, 'bad'); return; }
@@ -2909,8 +2915,9 @@
     $('refClear').onclick = clearRef;
     $('refAdd').onclick = importRefs;
     $('refAddSel').onclick = addRef;
-    $('splitLayers').onclick = function () { splitToLayers('pixel'); };
-    $('splitRebuild').onclick = function () { splitToLayers('rebuild'); };
+    // v0.16.5：旧版两个入口已从面板撤下，函数保留供日后按需复用
+    if ($('splitLayers')) $('splitLayers').onclick = function () { splitToLayers('pixel'); };
+    if ($('splitRebuild')) $('splitRebuild').onclick = function () { splitToLayers('rebuild'); };
 
     // 元素提取（v0.16.0）：把私有能力暴露给 splitter-ui.js，并初始化它的 UI
     window.__SNB__ = {

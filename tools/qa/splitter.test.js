@@ -175,4 +175,121 @@ t('真实素材：u15_v2_elements_phase2.json 兼容', () => {
   assert.ok(Math.min(...xs) > 570 && Math.max(...xs) < 1190 && Math.min(...ys) > 330 && Math.max(...ys) < 2170);
 });
 
+// ---- v0.16.4 统一计划 + 遮挡图预检 + 像素蒙版选择 ----
+t('validateOcclusionGraph: 合法图 / 未知引用 / 循环 / 背景置顶', () => {
+  const ok = S.normalizeElements([
+    { id: 'bg', category: 'background', bbox: [0, 0, 1000, 1000], z_index: 0, occlusion: { occludes: [], occluded_by: ['prod'] } },
+    { id: 'prod', category: 'product', bbox: [300, 100, 700, 900], z_index: 10, occlusion: { occludes: ['bg'], occluded_by: [] } }
+  ]);
+  assert.deepStrictEqual(S.validateOcclusionGraph(ok), []);
+
+  const bad1 = S.normalizeElements([
+    { id: 'prod', category: 'product', bbox: [300, 100, 700, 900], z_index: 10, occlusion: { occludes: ['ghost'], occluded_by: [] } }
+  ]);
+  assert.ok(S.validateOcclusionGraph(bad1).some(e => e.indexOf('不存在的元素') >= 0));
+
+  const bad2 = S.normalizeElements([
+    { id: 'a', category: 'product', bbox: [100, 100, 300, 300], z_index: 10, occlusion: { occludes: ['b'], occluded_by: ['b'] } },
+    { id: 'b', category: 'product', bbox: [100, 100, 300, 300], z_index: 20, occlusion: { occludes: ['a'], occluded_by: ['a'] } }
+  ]);
+  assert.ok(S.validateOcclusionGraph(bad2).some(e => e.indexOf('循环引用') >= 0));
+
+  const bad3 = S.normalizeElements([
+    { id: 'bg', category: 'background', bbox: [0, 0, 1000, 1000], z_index: 0, occlusion: { occludes: ['prod'], occluded_by: [] } },
+    { id: 'prod', category: 'product', bbox: [300, 100, 700, 900], z_index: 10, occlusion: { occludes: [], occluded_by: ['bg'] } }
+  ]);
+  assert.ok(S.validateOcclusionGraph(bad3).some(e => e.indexOf('背景') >= 0));
+});
+
+t('pixelSelection: 不依赖多边形，输出 bbox/production/text_content 与遮挡框', () => {
+  const els = S.normalizeElements([
+    { id: 'bg', category: 'background', bbox: [0, 0, 1000, 1000], z_index: 0 },
+    { id: 'prod', category: 'product', bbox: [300, 100, 700, 900], z_index: 10,
+      production: 'preserve', extraction_priority: 1, occlusion: { occludes: ['bg'], occluded_by: ['txt'] } },
+    { id: 'txt', category: 'text', bbox: [720, 200, 950, 300], z_index: 20,
+      production: 'ocr_text', text_content: '新年特价', extraction_priority: 2, occlusion: { occludes: ['prod'], occluded_by: [] } }
+  ]);
+  const sel = S.pixelSelection(els, 'default_complete', ['prod', 'txt']);
+  assert.deepStrictEqual(sel.map(s => s.id), ['prod', 'txt']);
+  assert.deepStrictEqual(sel[0].bbox, [300, 100, 700, 900]);
+  assert.strictEqual(sel[0].production, 'preserve');
+  assert.deepStrictEqual(sel[0].subtract, [[720, 200, 950, 300]]);
+  assert.strictEqual(sel[1].production, 'ocr_text');
+  assert.strictEqual(sel[1].text_content, '新年特价');
+});
+
+t('PLAN_SYSTEM_V2: 只出定位不出多边形', () => {
+  assert.ok(S.PLAN_SYSTEM_V2.indexOf('production') >= 0);
+  assert.ok(S.PLAN_SYSTEM_V2.indexOf('bbox') >= 0);
+  assert.strictEqual(S.PLAN_SYSTEM_V2.indexOf('polygon_outline'), -1);
+});
+
+t('活字字段与 pixelExtractable: 透传样式/颜色并排除背景', () => {
+  const els = S.normalizeElements([
+    { id: 'bg', category: 'background', bbox: [0, 0, 1000, 1000], production: 'rebuild_bg', z_index: 0 },
+    { id: 'txt', category: 'text', bbox: [100, 100, 500, 140], production: 'ocr_text',
+      text_content: 'POP THE MOMENT', text_style: 'bold', text_color: '#FF8800', z_index: 10 }
+  ]);
+  assert.strictEqual(S.pixelExtractable(els[0]), false);
+  assert.strictEqual(S.pixelExtractable(els[0], true), true); // 保留原图档：背景也单独成层
+  assert.strictEqual(S.pixelExtractable(els[1]), false);                 // 未开启小字活字：文字不拆
+  assert.strictEqual(S.pixelExtractable(els[1], false, true), true);     // 开启且是小印刷体：打成活字
+  assert.strictEqual(S.pixelExtractable(els[1], false, false), false);   // 显式关闭：并入背景
+  assert.strictEqual(S.pixelExtractable(els[0], true, false), true);     // 非文字背景不受影响
+  const sel = S.pixelSelection(els, 'default_complete', ['bg', 'txt']);
+  assert.strictEqual(sel.length, 2); // 背景过滤由 pixelExtractable 在 extractPixel 中负责
+  assert.strictEqual(sel[1].text_style, 'bold');
+  assert.strictEqual(sel[1].text_color, '#FF8800');
+});
+
+t('isSmallPrint: 只放行小印刷体，硬拦手写/艺术大字', () => {
+  const small = S.normalizeElements([
+    { id: 'cap', category: 'text', bbox: [80, 80, 300, 115], production: 'ocr_text',
+      text_content: 'SWEET COMFORT', text_kind: 'print' }
+  ])[0];
+  const art = S.normalizeElements([
+    { id: 'title', category: 'text', bbox: [100, 300, 900, 600], production: 'ocr_text',
+      text_content: '海盐芭乐冰茶', text_kind: 'display' }
+  ])[0];
+  assert.strictEqual(small.text_kind, 'print');
+  assert.strictEqual(S.isSmallPrint(small), true);
+  assert.strictEqual(S.isSmallPrint(art), false);
+  assert.strictEqual(S.pixelExtractable(art, false, true), false); // display 永不拆
+  // 无 text_kind 时按 bbox 面积兜底：整幅大字不算小印刷体
+  assert.strictEqual(S.isSmallPrint({ category: 'text', bbox: [0, 0, 1000, 1000],
+    production: 'ocr_text', text_content: '大字' }), false);
+});
+
+t('isDisplayText: 背景巨型字硬闸，print 标签也不能越闸', () => {
+  // 真实百事海报：POP 单行字高 5.3% 画面高，VLM 误标 print 也必须拦住
+  const pop = S.normalizeElements([
+    { id: 'pop', category: 'text', bbox: [53, 790, 232, 843], production: 'ocr_text',
+      text_content: 'POP', text_kind: 'print' }
+  ])[0];
+  const moment = S.normalizeElements([
+    { id: 'moment', category: 'decoration', bbox: [53, 850, 548, 900],
+      production: 'preserve', text_kind: 'display' }
+  ])[0];
+  const sweet = S.normalizeElements([
+    { id: 'sweet', category: 'text', bbox: [45, 480, 135, 570], production: 'ocr_text',
+      text_content: 'SWEET\nCOMFORT\nFOR\nALONE TIME', text_kind: 'print' }
+  ])[0];
+  assert.strictEqual(S.isDisplayText(pop), true);
+  assert.strictEqual(S.isSmallPrint(pop), false);
+  assert.strictEqual(S.pixelExtractable(pop, false, true), false);
+  assert.strictEqual(S.isDisplayText(moment), true);
+  assert.strictEqual(S.pixelExtractable(moment, false, true), false);
+  assert.strictEqual(S.isDisplayText(sweet), false); // 4 行小字按行拆开后字高仅 2.25%
+  assert.strictEqual(S.isSmallPrint(sweet), true);
+});
+
+t('PLAN_SYSTEM_V2: 含活字字段与 PS AI 兜底标记规则', () => {
+  assert.ok(S.PLAN_SYSTEM_V2.indexOf('text_content') >= 0);
+  assert.ok(S.PLAN_SYSTEM_V2.indexOf('text_style') >= 0);
+  assert.ok(S.PLAN_SYSTEM_V2.indexOf('text_color') >= 0);
+  assert.ok(S.PLAN_SYSTEM_V2.indexOf('uncertain') >= 0);
+  assert.ok(S.PLAN_SYSTEM_V2.indexOf('text_kind') >= 0);
+  assert.ok(S.PLAN_SYSTEM_V2.indexOf('小号规整印刷体') >= 0);
+});
+
 console.log('\n' + pass + ' tests passed' + (process.exitCode ? ' (with failures)' : ''));

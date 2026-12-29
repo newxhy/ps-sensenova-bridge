@@ -29,6 +29,30 @@
     '7. 输出 5-18 个元素，按从底到顶排序。'
   ].join(NL);
 
+  // v0.16.4 统一计划：VLM 只负责定位/分类/遮挡，像素边界交给 BiRefNet-lite
+  var PLAN_SYSTEM_V2 = [
+    '你是电商海报视觉分析师。看这张海报，列出画面中所有可独立提取的视觉元素。',
+    '只输出一个 JSON 对象，不要解释、不要 Markdown 代码块。格式：',
+    '{"elements":[{"id":"唯一英文ID_序号","name":"中文名称","category":"product|decoration|background|text|character|product_component","bbox":[x1,y1,x2,y2],"z_index":数字,"occlusion":{"occludes":[ID...],"occluded_by":[ID...]},"production":"preserve|ocr_text|shape|rebuild_bg","text_content":"若是文字层写出准确内容，否则空字符串","text_style":"normal|bold|italic","text_color":"#RRGGBB","text_kind":"print|display","segmentation_available":false,"segmentation_format":null}]}',
+    '坐标规则：bbox 使用 0-1000 归一化坐标，[x1,y1,x2,y2] 为左上角到右下角；bbox 宁可略紧也不要框进大量背景。',
+    '规则：',
+    '1. 商品主体必须单独识别，不得把商品包装、Logo、标签与背景混为一体。',
+    '2. 商品默认保持完整（瓶身+瓶塞+麻绳+蜡封+标签+瓶内液体算一个整体）；只有当它明显由多个可独立使用的部件组成、且值得单独编辑时，才拆出 product_component 子件，子件必须带 "part_of":"完整商品ID" 和 "component_mode_only":true。',
+    '3. 画面没有人物就不要输出 character。',
+    '4. 每个元素 id 唯一；z_index 越大越靠前（背景为 0）。',
+    '5. production：商品/人物/实拍照片填 preserve，印刷体可重建文字填 ocr_text 并给出准确 text_content / text_style / text_color（艺术变形字、立体描边字填 preserve，不得冒充活字），封闭纯色块填 shape，需要 AI 补全的场景底填 rebuild_bg。',
+    '5b. 文字分级（最重要，必须严格执行）：',
+    ' (1) 小号规整印刷体 = 画面两侧/四角的英文短句、括号小字、副标题、说明文案、卖点行、参数/价格条、多行小字。这些必须【逐个】列为独立元素：category=text、production=ocr_text、text_kind=print，并写出准确 text_content（多行用 \n 分隔）、text_style、text_color。禁止把它们并入背景，禁止只在 occlusion 里引用却不输出元素。主标题两侧对称的小字尤其不能漏。',
+    ' (2) 巨型装饰字/主视觉大字/手写毛笔字/立体字/发光字/透视字/描边艺术字/被商品压住的大标题，尤其是【压在背景上的巨型英文大写主标题】（例如 POP / THE MOMENT 这种字号远大于说明小字、占据画面一角或半幅的白色大字），属于背景画面：绝不能标 ocr_text 或 text_kind=print（活字重建会换掉原字体、毁掉设计）。这类字要【单列】一个元素：category=decoration 或 text、production=preserve、text_kind=display、bbox 紧贴字块；不要并进 background 元素里消失，插件需要它的 bbox 把原字按原像素回贴到底图上。',
+    ' (2b) 字号硬判据：单行字高超过画面高度 4% 的文字，一律 display，无论是否规整印刷体。低处成排的 CLASSIC TASTE / ICE COLD / SINCE 1898 / 系列说明这类小字才是 print。',
+    ' (3) 拿不准时：字小、规整、横平竖直、可换成系统字体不影响观感 → print；字大、有笔锋/连笔/变形/渐变/立体 → display 或并入背景。',
+    '5c. 背景元素（category=background）只涵盖场景、天空、地面、墙面/光影；bbox 尽量覆盖整幅画面，production 填 rebuild_bg。融入背景的巨型艺术字/Hero 大字按 5b(2) 单列 display 元素，不要塞进 background 里。',
+    '6. occlusion 只允许引用本次输出中真实存在的 ID，禁止循环遮挡；背景不得 occludes 任何元素。凡是 occlusion 里出现的 ID，都必须在 elements 中输出对应元素（要引用就先列出来）。',
+    '7. segmentation_available 恒为 false，segmentation_format 恒为 null——这里只做识别与定位，不产生 Mask 或多边形。',
+    '8. 输出 4-20 个元素，按从底到顶排序；小印刷体文字要占够名额，不要为了凑简洁而省略。',
+    '9. 深色背景上的反光物体、玻璃/透明容器、与背景色接近的主体，uncertain 设为 true；所有小印刷体 ocr_text 必须给准 text_style / text_color / text_kind=print。'
+  ].join(NL);
+
   var OUTLINE_SYSTEM = [
     '你是电商海报的轮廓规划师。给你一张海报和它的元素清单，为每个元素补充多边形轮廓。',
     '只输出一个 JSON 对象，不要解释、不要 Markdown 代码块。格式：',
@@ -209,7 +233,18 @@
       extraction_priority: clamp(Math.round(prio), 1, 5),
       polygon_note: String(it.polygon_note || '').slice(0, 200),
       part_of: it.part_of ? String(it.part_of) : null,
-      component_mode_only: !!it.component_mode_only
+      component_mode_only: !!it.component_mode_only,
+      production: (function () {
+        var p = String(it.production || '').toLowerCase();
+        return (p === 'preserve' || p === 'ocr_text' || p === 'shape' || p === 'rebuild_bg') ? p : 'preserve';
+      })(),
+      text_content: String(it.text_content || '').slice(0, 200),
+      text_style: String(it.text_style || '').toLowerCase().slice(0, 30),
+      text_color: /^#[0-9a-fA-F]{6}$/.test(String(it.text_color || '')) ? String(it.text_color) : '',
+      text_kind: (function () {
+        var k = String(it.text_kind || '').toLowerCase();
+        return (k === 'print' || k === 'display') ? k : '';
+      })()
     };
   }
 
@@ -331,6 +366,125 @@
     return out;
   }
 
+  // ---------- 遮挡图结构预检（v0.16.4） ----------
+  // 拦截未知 ID、循环遮挡、背景置顶；返回错误字符串数组，空数组表示通过
+  function validateOcclusionGraph(elements) {
+    var errs = [], byId = {}, i, j, id;
+    for (i = 0; i < elements.length; i++) byId[elements[i].id] = elements[i];
+    for (i = 0; i < elements.length; i++) {
+      var e = elements[i], o = e.occlusion || { occludes: [], occluded_by: [] };
+      var refs = (o.occludes || []).concat(o.occluded_by || []);
+      for (j = 0; j < refs.length; j++) {
+        if (!byId[refs[j]]) errs.push(e.id + ' 引用了不存在的元素 ' + refs[j]);
+      }
+      if (String(e.category).toLowerCase() === 'background' &&
+          (e.z_index > 0 || (o.occludes && o.occludes.length))) {
+        errs.push('背景元素 ' + e.id + ' 不得置顶或遮挡其他元素');
+      }
+    }
+    var state = {};
+    function visit(e) {
+      if (state[e.id] === 2) return;
+      if (state[e.id] === 1) { errs.push('遮挡关系存在循环引用，涉及 ' + e.id); return; }
+      state[e.id] = 1;
+      var oc = (e.occlusion && e.occlusion.occludes) || [];
+      for (var k = 0; k < oc.length; k++) if (byId[oc[k]]) visit(byId[oc[k]]);
+      state[e.id] = 2;
+    }
+    for (i = 0; i < elements.length; i++) visit(elements[i]);
+    return errs;
+  }
+
+  // 被更高 z 遮挡者的 bbox（供像素蒙版链路记录/复核）
+  function occluderBoxes(element, elements, mode) {
+    var list = resolveMode(elements, mode), ids = (element.occlusion && element.occlusion.occluded_by) || [];
+    var out = [];
+    for (var i = 0; i < ids.length; i++) {
+      for (var j = 0; j < list.length; j++) {
+        var o = list[j];
+        if (o.id !== ids[i]) continue;
+        if (o.z_index > element.z_index) out.push(o.bbox);
+        break;
+      }
+    }
+    return out;
+  }
+
+  // v0.16.4 像素蒙版链路：只取 bbox / 类别 / 遮挡，不依赖多边形
+  function pixelSelection(elements, mode, selectedIds) {
+    var list = resolveMode(elements, mode), sel = {}, out = [];
+    for (var s = 0; s < (selectedIds || []).length; s++) sel[selectedIds[s]] = true;
+    for (var i = 0; i < list.length; i++) {
+      var e = list[i];
+      if (!sel[e.id] || !e.bbox) continue;
+      out.push({
+        id: e.id, name: e.name, category: e.category, bbox: e.bbox,
+        production: e.production || 'preserve',
+        text_content: e.text_content || '',
+        text_style: e.text_style || '',
+        text_color: e.text_color || '',
+        uncertain: !!e.uncertain,
+        subtract: occluderBoxes(e, elements, mode)
+      });
+    }
+    out.sort(function (a, b) {
+      var pa = 3, pb = 3;
+      for (var k = 0; k < list.length; k++) {
+        if (list[k].id === a.id) pa = list[k].extraction_priority;
+        if (list[k].id === b.id) pb = list[k].extraction_priority;
+      }
+      return pa - pb;
+    });
+    return out;
+  }
+
+  // 单行字高占画面高度的比例：把多行小字拆成单行再比，避免「4 行小字」被误判成大字
+  function textLineHeight(e) {
+    if (!e || !e.bbox || e.bbox.length !== 4) return 0;
+    var txt = String(e.text_content || '');
+    var lines = txt.split(/\r|\n|\||\\n/).filter(function (x) { return String(x).trim(); }).length;
+    if (lines < 1) lines = 1;
+    return Math.abs(e.bbox[3] - e.bbox[1]) / 1000 / lines;
+  }
+
+  // 主视觉/背景大字判定：VLM 的 display 标签、或单行字高 >4% 画面高度、或占画面 >4% 面积。
+  // 这类字绝不建活字，也不单独拆层，由插件按原像素回贴到背景层。
+  function isDisplayText(e) {
+    if (!e) return false;
+    if (String(e.text_kind || '').toLowerCase() === 'display') return true;
+    var cat = String(e.category || '').toLowerCase();
+    var isTxt = cat === 'text' || e.production === 'ocr_text';
+    if (!isTxt && cat !== 'decoration') return false;
+    if (!e.bbox || e.bbox.length !== 4) return false;
+    var area = Math.abs((e.bbox[2] - e.bbox[0]) * (e.bbox[3] - e.bbox[1])) / 1e6;
+    return textLineHeight(e) > 0.04 || area > 0.04;
+  }
+
+  // 小印刷体判定：只有「规整、小号、能安全换成系统字体」的文字才允许打成活字。
+  // 字号硬闸在前，VLM 的 print 标签也不能越闸（防止 POP / THE MOMENT 这类巨型印刷体被误拆）。
+  function isSmallPrint(e) {
+    if (!e || !e.bbox) return false;
+    var cat = String(e.category || '').toLowerCase();
+    if (cat !== 'text' && e.production !== 'ocr_text') return false;
+    if (!String(e.text_content || '').trim()) return false;
+    if (isDisplayText(e)) return false;
+    return true;
+  }
+
+  // 像素档可提取判定：不依赖多边形。
+  // keepBg=true（底：保留原图）时连 background 类也各自拆成独立原像素层（山、背景纸…）；
+  // keepBg=false（底：空背景）时背景类统一交给 U1.6 底图，不作为独立前景层。
+  // 文字类只有 printText=true 且 isSmallPrint(e) 时才拆成可编辑活字；艺术/手写大字永远不拆（保原设计字体）。
+  function pixelExtractable(e, keepBg, printText) {
+    if (!e || !e.bbox) return false;
+    var cat = String(e.category).toLowerCase();
+    var isTxt = cat === 'text' || e.production === 'ocr_text';
+    if (isDisplayText(e)) return false; // 背景大字不拆层，由底图原像素回贴
+    if (isTxt && !(printText === true && isSmallPrint(e))) return false;
+    if (keepBg) return true;
+    return cat !== 'background' && e.production !== 'rebuild_bg';
+  }
+
   // ---------- 坐标映射 ----------
   function polygonToPixels(poly, width, height) {
     var out = [];
@@ -441,6 +595,7 @@
   return {
     NL: NL,
     PLAN_SYSTEM: PLAN_SYSTEM,
+    PLAN_SYSTEM_V2: PLAN_SYSTEM_V2,
     OUTLINE_SYSTEM: OUTLINE_SYSTEM,
     parseJsonLoose: parseJsonLoose,
     normalizeBBox: normalizeBBox,
@@ -456,6 +611,13 @@
     resolveMode: resolveMode,
     occluderPolygons: occluderPolygons,
     extractionSelection: extractionSelection,
+    validateOcclusionGraph: validateOcclusionGraph,
+    occluderBoxes: occluderBoxes,
+    pixelSelection: pixelSelection,
+    pixelExtractable: pixelExtractable,
+    isSmallPrint: isSmallPrint,
+    isDisplayText: isDisplayText,
+    textLineHeight: textLineHeight,
     polygonToPixels: polygonToPixels,
     bboxToPixels: bboxToPixels,
     pointInPolygon: pointInPolygon,

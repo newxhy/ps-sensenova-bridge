@@ -1,11 +1,11 @@
 ﻿<?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <ExtensionManifest Version="7.0" ExtensionBundleId="com.sensenova.ps.bridge"
-    ExtensionBundleVersion="0.16.3"
+    ExtensionBundleVersion="0.16.18"
     ExtensionBundleName="SenseNovaBridge"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 
     <ExtensionList>
-        <Extension Id="com.sensenova.ps.bridge.panel" Version="0.16.3" />
+        <Extension Id="com.sensenova.ps.bridge.panel" Version="0.16.18" />
     </ExtensionList>
 
     <ExecutionEnvironment>
@@ -28,11 +28,11 @@
                     <MainPath>./index.html</MainPath>
                     <ScriptPath>./host.jsx</ScriptPath>
                     <CEFCommandLine>
-                        <!-- 闈㈡澘鐢?Node 鐨?https 鐩磋繛 API锛岀粫寮€娴忚鍣?CORS锛涙枃浠惰鍐欎篃璧?Node -->
+                        <!-- 面板用 Node 的 https 直连 API，绕开浏览器 CORS；文件读写也走 Node -->
                         <Parameter>--enable-nodejs</Parameter>
                         <Parameter>--mixed-context</Parameter>
                         <Parameter>--disable-gpu</Parameter>
-                        <!-- 闈㈡澘琚?PS 閬尅鏃朵笉闄嶇骇娓叉煋锛涘悓鏃剁粫寮€ CEP 鐨?TSF 杈撳叆娉曡€侀棶棰?-->
+                        <!-- 面板被 PS 遮挡时不降级渲染；同时绕开 CEP 的 TSF 输入法兼容问题 -->
                         <Parameter>--disable-features=CalculateNativeWinOcclusion,TSFImeSupport</Parameter>
                     </CEFCommandLine>
                 </Resources>
@@ -41,7 +41,7 @@
                 </Lifecycle>
                 <UI>
                     <Type>Panel</Type>
-                    <Menu>鏃ユ棩鏂?路 鐢熷浘鍥炲～</Menu>
+                    <Menu>日日新 · 生图回填</Menu>
                     <Geometry>
                         <Size>
                             <Height>780</Height>

@@ -19,9 +19,9 @@
 5. 点「生成并回填」→ 出图成为智能对象，插在源图层上方，其他图层原样保留
 6. 字糊了或错字：勾「生成后自检修正」，或对上一版点「海报纠错重绘」新建一层对比
 
-**拆图（两种模式）**
+**拆图（一键分层）**
 
-选中一层 →「像素提取拆层」（快，纯色背景/边界清晰的图）或「AI 重构拆层」（复杂 AI 生成海报，先逆向还原场景底，再用 Photoshop 原生 AI 分割提取主体/图标，文字由 PS 建可编辑文字图层）。产品层标注「（请替换实拍图）」方便换实拍图，归到「拆分 · 原层名」组里。
+选中一层 →「识别并提取」：视觉模型只负责定位元素（不再画多边形），本地 BiRefNet-lite 服务给像素级主体蒙版，U1.6 Lite 免费 API 重绘空背景；主体按**原图像素**建蒙版图层，小印刷体转成可编辑文字图层，主视觉/背景大字按原像素回贴到背景层。也可「仅预览」看识别结果，或「按勾选提取」只拆选中的几个。结果归到「拆分 · 原层名」组，原图层隐藏保留为参考。旧版「像素提取拆层 / AI 重构拆层」两个入口已合并撤下。
 
 **参数与结果**
 
@@ -180,7 +180,9 @@
 - 需要联网，且依赖商汤接口的可用性与配额
 - 单张生成 20–40 秒属正常
 
-## 图像到图层
+## 旧版拆层实现（v0.15–v0.16.3，面板入口已撤下，保留作设计记录）
+
+> 现用方案见下一节「元素提取 / 图像到图层（v0.16.18）」。以下洪水填充 + PS AI 重构的两个入口在 v0.16.5 已从面板撤下，函数保留在 `panel.js` 供日后按需复用。
 
 两种模式共用 `sensenova-6.9-flash` 做视觉规划（关闭思考，稳定输出归一化 0–1 坐标的 JSON 数组；不传 `response_format=json_object`，否则会把顶层数组压成单个对象），像素提取最多 8 层、AI 重构最多 12 层，按层级归到「拆分 · 原层名」组。
 
@@ -199,21 +201,36 @@
 - `kind:'text'` 的层由 PS 直接建 `LayerKind.TEXT` 可编辑文字图层（含 OCR 内容、颜色、粗斜体、多行换行），用 3 轮 bounds 闭环校准字号与位置；图标/分隔线标 `decoration` 走像素提取并单独成层，不会被场景底重建抹掉
 - `kind:'object'` 的层自动加「（请替换实拍图）」后缀，打开 PSD 直接换产品实拍即可
 
-局限：重构层给的是视觉合理、可继续编辑的分层起点，不是像素级复原；文字层是重制而非原字体/描边/变形的完整还原，细线图标与玻璃瓶半透明反光仍可能需手修蒙版。PS 的 `autoCutout` 视设置可能走云端处理，不承诺纯离线。全程只依赖 PS + SenseNova API，不增加本地模型或第三方工具。
+局限（旧版）：重构层给的是视觉合理、可继续编辑的分层起点，不是像素级复原；文字层是重制而非原字体/描边/变形的完整还原，细线图标与玻璃瓶半透明反光仍可能需手修蒙版。PS 的 `autoCutout` 视设置可能走云端处理，不承诺纯离线。旧版全程只依赖 PS + SenseNova API，不增加本地模型或第三方工具——这也正是它容易产生碎层、误抠的原因，v0.16.18 起改由 BiRefNet-lite 出蒙版。
 
-## 元素提取（v0.16.0，先看轮廓再提取）
+## 元素提取 / 图像到图层（v0.16.18）
 
-面向「识别 → 轮廓预览 → 人工确认 → 原图提取」四阶段，不新增付费服务、不要求本地模型。
+**设计原则**：VLM 只做「定位与语义」，像素活一律交给专门的引擎。不让模型画多边形、不做洪水填充、不按矩形硬抠——避免碎层、误抠与主体掉像素。
 
-1. **识别**：`sensenova-6.9-flash` 输出元素 JSON（id / name / category / bbox / z_index / occlusion / segmentation_available=false）。
-2. **轮廓规划**：同一模型补充 `polygon_outline`、`alpha_complex`、`uncertain`、`extraction_priority`、`polygon_note`；轮廓只是规划线，不是 Mask。
-3. **Photoshop 轮廓预览**：新建独立「轮廓预览 · 原文件名」文档，逐元素画彩色描边 + 标签层；原文档与原图层完全不动。面板画布同步显示，可点选元素、显隐轮廓、拖顶点/加点/删点、撤销重做。
-4. **确认后提取**：点「确认提取」才在原文档按多边形建选区 → 减去上层遮挡者 → 可选羽化 → 图层蒙版，归组「拆分 · 原层名」，图层名 `ID · 名称`，原图隐藏保留为参考，画布尺寸与位置不变。
+1. **识别（一键）**：`sensenova-6.9-flash`（关思考）按 `PLAN_SYSTEM_V2` 输出元素 JSON：id / name / category / bbox / z_index / occlusion / production / text_kind / text_content。只出定位框，不出 `polygon_outline`。
+2. **蒙版**：本地 `biref_segment.py` 的 `/segment` 用 **BiRefNet-lite（44.4M，CUDA/CPU）** 出整图 alpha，再按 `intersect | roi | rect` 与元素 bbox 求交、减去上层遮挡框；文字/小图标 `fg=0` 时直接走 `rect`。
+3. **背景**：`/background` 调 U1.6 Lite 免费 `/v1/images/edits` 重绘**空背景**（默认档），提示词要求延伸周围已有同色同质背景、禁止新增 scenery/landscape/objects/残影。另有「场景底」档（去叠加层场景底）。
+4. **文字三级分流**：
+   - 小印刷体（`print` + 字高小）→ 擦掉后由 PS 建**可编辑文字图层**（内容/颜色/字号/样式来自识别结果）；
+   - 主视觉/背景大字（`display`，含 POP、毛笔字、海报标题；单行字高 >4% 画面高度一律硬闸）→ **不拆层、不擦**，用 `keep_boxes` 从原图取紧框原像素羽化回贴到空底，成为背景层的一部分；
+   - 其余文字默认不拆。
+5. **提取**：`host.jsx` 按蒙版在原文档建图层，归组「拆分 · 原层名」，图层名 `ID · 名称`，原图隐藏保留为参考，画布尺寸与位置不变，主体保持原像素。
 
-- **商品默认完整**：`完整商品` 模式只输出一个完整商品层；`组件模式` 才拆分 `part_of` / `component_mode_only=true` 的内部组件（玻璃、油液、标签、瓶塞、麻绳、蜡封、标签文字/插画）。
-- 玻璃、液体、水彩软边等 `alpha_complex=true` 的元素会提示在 PS 中精修蒙版；`uncertain=true` 的轮廓为近似值。
-- 背景修复不阻塞本流程：需要时继续用「AI 重构拆层」（可选，1 次出图）。
-- 详细架构、数据结构、测试与限制见 [`docs/split-layers-mvp.md`](docs/split-layers-mvp.md)。
+**PS 原生 AI 兜底**：面板「PS AI 兜底」默认**关闭**；勾上后也只在 `isEmpty || suspicious` 的异常蒙版上才用 `autoCutout` / `objectSelection`，且必须 `psAIOnly` 才允许覆盖蒙版，避免把 BiRefNet 已经扣好的完整主体挖空。
+
+**本地服务**（可选，做空背景/像素蒙版时需要）：
+
+```
+pip install torch torchvision transformers numpy pillow requests opencv-python
+cd com.sensenova.ps.bridge
+python biref_segment.py 17862     # 或双击 start_biref.cmd
+```
+
+服务只监听 `127.0.0.1:17862`，提供 `/health`、`/segment`、`/background`；U1.6 凭据从 `~/.workbuddy/models.json` 读取（不入库、不硬编码）。首次启动会从 HuggingFace 拉 `ZhengPeng7/BiRefNet_lite`。
+
+- **商品默认完整**：`完整商品` 模式只输出一个完整商品层；`组件模式` 才拆分 `part_of` / `component_mode_only=true` 的内部组件。
+- CEP 缓存坑：`panel.js` 初始化强制 `$.evalFile(host.jsx)` 并校验 `HOST_VER`，版本不符会在状态栏提示关面板重开。
+- `tools/qa/splitter.test.js` 28 项单测；早期架构与数据结构见 [`docs/split-layers-mvp.md`](docs/split-layers-mvp.md)。
 
 ## 海报与信息图
 
@@ -243,6 +260,15 @@ U1.6 的文字渲染很强，但也会出乱码。两条路径都按官方 `prom
 - **结果操作**：生成后「查看原尺寸」按 1:1 覆盖显示（点击关闭）；「导出」另存 PNG；生成等待中「取消」可中断请求（直连会 destroy 请求，系统通道会 kill 子进程），取消后不回填
 
 ## 更新日志
+
+**v0.16.18**
+
+- **分层方案定型**：弃用 VLM 多边形与洪水填充，改用 `PLAN_SYSTEM_V2` 只出定位框 + 本地 BiRefNet-lite 像素蒙版（`intersect|roi|rect`）+ U1.6 Lite 免费 API 重建**空背景**（默认档），主体全程原像素
+- **文字三级分流**：小印刷体转可编辑文字图层；主视觉/背景大字（POP、毛笔字、海报标题）按 `text_kind=display` 硬闸不拆层，用 `keep_display_boxes` 从原图取紧框原像素羽化回贴到空底；小字擦除走 `erase_boxes` 局部 inpaint，不动背景渐变
+- **PS AI 兜底收窄**：默认关闭，仅 `isEmpty/suspicious` 且 `psAIOnly` 才允许覆盖蒙版，修掉 AI 把水果/杯子的冰挖空的问题
+- **入口合并**：「识别并提取」一键跑完识别+提取，另有「仅预览」「按勾选提取」；旧版两个拆层入口撤下；背景档合并为「空背景（U1.6 重绘）」/「场景底」，scene hint 接入 UI
+- **背景重建通用化**：clean 提示词改为延伸周围已有同色同质背景、禁止新增天空/雪山/草地/物体/残影，修掉粉色底被重绘成蓝天草地
+- **工程化**：`HOST_VER` 强制校验防 CEP 旧 host 缓存、bbox 矩形原像素兜底、组强制可见、质感匹配默认关、manifest 中文乱码修复、脚本 `?v=` 破缓存；`splitter.test.js` 增至 28 项
 
 **v0.16.0**
 
@@ -432,13 +458,17 @@ com.sensenova.ps.bridge/
   index.html          面板结构
   styles.css          面板样式
   panel.js            面板逻辑：取图、风格库、请求、回填调度
-  host.jsx            Photoshop ExtendScript：导出参考图、贴图层
+  host.jsx            Photoshop ExtendScript：导出参考图、贴图层、按蒙版建分层
+  splitter.js         拆层规划：PLAN_SYSTEM_V2、元素归一化、文字分级
+  splitter-ui.js      拆层面板交互：识别/预览/提取/背景档/文字层
+  biref_segment.py    本地服务 127.0.0.1:17862：BiRefNet-lite 蒙版 + U1.6 背景重建
+  start_biref.cmd     本地服务一键启动
   api.ps1             系统通道（PowerShell 转发请求，支持 -Path/-Endpoint）
   styles/             风格库数据与预览图（catalog-styles.json/js、thumb、preview、NOTICE）
 tools/
   build_styles.py     从上游 catalog-prompts.json 生成风格库
   source/             上游 JSON 与 case-copy.js 快照、预览图缓存
-  qa/                 面板浏览器 QA harness
+  qa/                 面板浏览器 QA harness、splitter.test.js 单测
 安装.bat              安装脚本
 docs/                 说明与截图
 ```

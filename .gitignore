@@ -35,10 +35,20 @@ tools/source/app.js
 tools/source/i18n.js
 tools/source/index.html
 
-# 智能拆层 QA 产物（本地测试，不提交）
+# 智能拆层 QA 产物（本地测试素材与预览，不提交）
 tools/qa/out_*
 tools/qa/orig_*.png
-tools/qa/u15_v2_1781x2353.png
+tools/qa/_*.png
+tools/qa/user_*.png
+tools/qa/u15_v2_*.png
+
+# 本地一次性诊断脚本（含本机绝对路径，不入库）
+tools/qa/_check_mask*.py
+tools/qa/splitter_mask_ps_test.jsx
+
+# Python 缓存
+__pycache__/
+*.pyc
 
 # 本地交接
 交接.md

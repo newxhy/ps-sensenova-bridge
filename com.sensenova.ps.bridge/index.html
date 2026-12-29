@@ -11,7 +11,7 @@
   <header class="hdr">
     <span class="brand">日日新<b>生图回填</b></span>
     <span class="dot" id="dot"></span>
-    <span class="ver">v0.16.3</span>
+    <span class="ver">v0.16.18</span>
   </header>
 
   <section class="block">
@@ -140,7 +140,7 @@
       <label class="chk"><input type="checkbox" id="stretch" checked />拉伸铺满</label>
       <label class="chk"><input type="checkbox" id="wm" />加水印</label>
       <label class="chk" title="生成前先用对话模型把短提示词扩写成完整描述（约 3–10 秒）；超过 300 字的提示词会跳过"><input type="checkbox" id="aiExpand" />生成前 AI 扩写</label>
-      <label class="chk" title="给回填层加 0.5px 柔化 + 1.5% 颗粒，贴近实拍质感；落成智能滤镜，可随时关"><input type="checkbox" id="matchTex" checked />质感匹配</label>
+      <label class="chk" title="默认关闭。开启后给回填层加 0.5px 柔化 + 1.5% 颗粒，落成可随时关的智能滤镜；需要更贴近实拍质感时再勾"><input type="checkbox" id="matchTex" />质感匹配</label>
     </div>
   </section>
 
@@ -169,9 +169,22 @@
 
   <section class="block" id="smartSplit">
     <div class="row">
-      <span class="label">元素提取（先看轮廓再提取）</span>
+      <span class="label">图像到图层 · 元素提取 <span class="ver">v0.16.18</span></span>
       <span class="spacer"></span>
       <span class="hint" id="ssState">—</span>
+    </div>
+    <div class="row">
+      <label class="chk" title="VLM 只给 bbox，本地 BiRefNet-lite 出像素级软边蒙版（推荐，需先运行 start_biref.cmd）"><input type="radio" name="ssEngine" id="ssEnginePixel" checked />像素蒙版</label>
+      <label class="chk" title="旧版：VLM 规划多边形轮廓后按选区提取，可手动修点"><input type="radio" name="ssEngine" id="ssEnginePoly" />轮廓多边形</label>
+      <span class="spacer"></span>
+      <select id="ssBgMode" class="num" title="背景来源（像素蒙版档生效，默认 U1.6 重绘空背景）">
+        <option value="clean" selected>底：空背景（U1.6 重绘）</option>
+        <option value="keep">底：保留原图（原场景）</option>
+      </select>
+    </div>
+    <div class="row">
+      <label class="chk" title="默认开启：把两侧/四角的小号规整印刷体（英文短句、括号小字、副标题）重建为 Photoshop 可编辑文字图层；手写毛笔字/艺术大字永不拆层，保持原设计字体。关掉则所有文字都并入背景"><input type="checkbox" id="ssLiveText" checked />小字转活字</label>
+      <label class="chk" title="默认关闭：只用 BiRefNet 软边蒙版（完整、可控）。仅当遇到黑底反光电器等显著性失效时手动勾上，改用 PS 原生 AI 选区；注意 AI 选区可能覆盖整图主体，造成内部挖空"><input type="checkbox" id="ssPSAI" />PS AI 兜底</label>
     </div>
     <div class="row">
       <label class="chk" title="商品保持完整：瓶身+瓶塞+标签+瓶内液体作为一个整体提取"><input type="radio" name="ssMode" id="ssModeComplete" checked />完整商品</label>
@@ -180,15 +193,16 @@
       <label class="chk" title="在画布和 PS 预览层上显示元素名称/ID"><input type="checkbox" id="ssLabels" checked />标签</label>
     </div>
     <div class="row">
-      <button id="ssAnalyze" class="primary grow" title="SenseNova 6.9 Flash 视觉分析：阶段1识别元素 → 阶段2规划多边形轮廓 → Photoshop 打开轮廓预览文档（不改原图）">识别并预览轮廓</button>
-      <button id="ssCancel" class="ghost" disabled title="关闭「轮廓预览」文档，丢弃未确认的修改">取消预览</button>
+      <button id="ssAnalyze" class="primary grow" title="一键：SenseNova 识别元素 → 自动按当前设置提取全部可提取元素（像素蒙版 / 活字 / 空背景 / PS 回写），不用再点第二次">识别并提取</button>
+      <button id="ssPreview" class="ghost" title="只识别并在面板里看清单/框，先勾选或改轮廓，再点「按勾选提取」">仅预览</button>
+      <button id="ssCancel" class="ghost" disabled title="关闭预览，丢弃未提取的识别结果">取消</button>
     </div>
     <div class="ss-canvas-wrap" id="ssCanvasWrap" hidden>
       <canvas id="ssCanvas" width="300" height="300"></canvas>
       <div class="ss-tools">
         <button id="ssUndo" class="ghost tiny" disabled>撤销</button>
         <button id="ssRedo" class="ghost tiny" disabled>重做</button>
-        <span class="hint">点选元素 · 拖顶点移动 · 双击边加点 · 右键顶点删点 · Alt+点击边加点</span>
+        <span class="hint" id="ssToolsHint">点选元素 · 拖顶点移动 · 双击边加点 · 右键顶点删点 · Alt+点击边加点</span>
       </div>
     </div>
     <div class="ss-list" id="ssList"></div>
@@ -197,23 +211,9 @@
       <input id="ssFeather" class="num" type="number" min="0" max="40" step="1" value="0" />
       <span class="hint">px · 0 = 硬边</span>
       <span class="spacer"></span>
-      <button id="ssExtractAll" class="ghost" disabled title="把当前模式下识别到的所有元素，各自提取成一个独立图层（每层带蒙版）">全部提取</button>
-      <button id="ssExtract" class="primary" disabled title="只有点这里才会按确认后的多边形从原图提取像素、建透明图层与蒙版">确认提取</button>
+      <button id="ssExtract" class="ghost" disabled title="按勾选提取：有勾选＝只拆勾中的；未勾选＝拆当前模式下全部可提取元素。用「仅预览」先看清单时用这个">按勾选提取</button>
     </div>
-    <div class="hint">阶段：识别 → 轮廓规划 → PS 预览 → 勾选/修点 → 确认提取。轮廓只是规划线，不是 Mask；玻璃、液体、水彩软边等透明边缘需在 PS 里用选区/蒙版精修。默认不拆商品内部组件。</div>
-  </section>
-
-  <section class="block">
-    <div class="row">
-      <span class="label">图像到图层</span>
-      <span class="spacer"></span>
-      <span class="hint" id="splitState">—</span>
-    </div>
-    <div class="row">
-      <button id="splitLayers" class="grow" title="用视觉模型识别画面元素，按元素切层、命名、按层级归组（快，适合纯色背景/边界清晰的图）">像素提取拆层</button>
-      <button id="splitRebuild" class="grow" title="逆向还原 AI 场景底（一次出图补全遮挡），用 Photoshop 原生 AI 分割提取商品/图标，文字建可编辑文字图层（适合复杂 AI 生成海报）">AI 重构拆层</button>
-    </div>
-    <div class="hint">像素提取快、保真，复杂背景易失效；AI 重构先还原场景底，PS 原生 AI 抠主体/图标、文字建可编辑文字图层，产品层标注后请自行替换为实拍图（约 15 秒出图）</div>
+    <div class="hint" id="ssHint">像素蒙版档：点「识别并提取」一次完成 识别 → BiRefNet-lite 软边 / PS AI / 矩形兜底 → 原图像素回写。小号印刷体（两侧英文、括号小字、副标题）默认打成可编辑活字层；手写毛笔字/艺术大字（POP / THE MOMENT 等）不拆层，按原像素回贴到背景层，保住原字体。想先看清单勾选就点「仅预览」。底选「保留原图（原场景）」时山/背景纸等背景类也各成 1 层；底选「空背景」时背景类合并为 1 个 U1.6 重绘的空底层。需先运行 start_biref.cmd。</div>
   </section>
 
   <footer class="status" id="status">正在连接 Photoshop…</footer>
@@ -222,9 +222,9 @@
   <img id="viewerImg" alt="生成结果原尺寸" />
   <div class="viewer-hint">1:1 原尺寸 · 点击任意处关闭</div>
 </div>
-<script src="./styles/catalog-styles.js"></script>
-<script src="./splitter.js"></script>
-<script src="./splitter-ui.js"></script>
-<script src="./panel.js"></script>
+<script src="./styles/catalog-styles.js?v=0.16.18"></script>
+<script src="./splitter.js?v=0.16.18"></script>
+<script src="./splitter-ui.js?v=0.16.18"></script>
+<script src="./panel.js?v=0.16.18"></script>
 </body>
 </html>

@@ -232,6 +232,17 @@ python biref_segment.py 17862     # 或双击 start_biref.cmd
 - CEP 缓存坑：`panel.js` 初始化强制 `$.evalFile(host.jsx)` 并校验 `HOST_VER`，版本不符会在状态栏提示关面板重开。
 - `tools/qa/splitter.test.js` 28 项单测；早期架构与数据结构见 [`docs/split-layers-mvp.md`](docs/split-layers-mvp.md)。
 
+## 产品配景（v0.17.0 阶段 B）
+
+面板「产品配景」区把一张真实产品图变成 PS 里可继续编辑的三层场景，全程不让生成模型碰商品中心像素：
+
+1. **抠图**：产品图可来自当前选中图层、已导入的参考图或本地上传；本地服务 `/segment` 用 BiRefNet-lite 出 alpha，并由新增的 `out_rgba_product` 直接产出「原图 RGB + alpha」的透明产品图。
+2. **机位/光向分析**：`sensenova-6.9-flash` 输出结构化 JSON（品类 / 主色 / 材质 / 机位 / 主光向 / 建议场景 / 留白位置），由 `scene-kit.js` 的 `validateShotDNA` 做**字段级校验**，非法枚举直接报错而不是靠子串猜；JSON 在面板里可编辑，机位与主光向也能用下拉覆盖。
+3. **空场景生成**：`buildBackgroundPrompt` 强制同机位、同主光向、台面接触面清晰、中心与文案槽位留空，并明确禁止任何文字、字母、数字、logo、水印和产品主体，再调 U1.6 `/v1/images/generations`。
+4. **PS 三层编组**：`host.jsx` 的 `buildSceneGroup` 从下到上建「背景层 · AI 空场景 / 接触阴影层（正片叠底、按光向偏移、不透明度可调） / 产品层 · 实拍原像素」，原图层隐藏保留为参考。**产品层与阴影层只 translate 不 resize**，只有 AI 背景允许 fit 到画布；源文件读入失败不会拖垮整组。
+
+接触阴影由 `/shadow` 基于产品 alpha 生成（按光向偏移 + 高斯模糊 + 下半部加权），是黑色 + alpha 的 RGBA，PS 里设正片叠底即可；阴影强度与光向共用 `shadowParams`。服务另备 `/blend_diff`（融合图与原合成图差分出「仅阴影/光效层」），供阶段 C「场景融入」使用。面板「AI 光影统一融合」按钮已预留，阶段 C 开放。
+
 ## 海报与信息图
 
 风格库新增「海报」分类（4 款，3:4）：产品海报·主标题压图、大促信息图、卖点对比图、拼贴手账海报。模板里用 `[主标题]` `[副标题]` `[卖点1..3]` `[价格]` `[日期]` 占位。
@@ -263,6 +274,14 @@ U1.6 的文字渲染很强，但也会出乱码。两条路径都按官方 `prom
 - **结果操作**：生成后「查看原尺寸」按 1:1 覆盖显示（点击关闭）；「导出」另存 PNG；生成等待中「取消」可中断请求（直连会 destroy 请求，系统通道会 kill 子进程），取消后不回填
 
 ## 更新日志
+
+**v0.17.0**（阶段 A 公共能力 + 阶段 B 产品配景）
+
+- **新增 `scene-kit.js`** 纯逻辑底座：`validateShotDNA` 机位光向 JSON 字段级校验、`validateStyleDNA` 成套主图锚点校验、`buildBackgroundPrompt` 空场景提示词、`SLOTS` 五槽位与 `buildSlotPrompts` 提示词组装、`shadowParams`；`tools/qa/scene-kit.test.js` 11 项单测
+- **本地服务扩端点**：`/segment` 加 `out_rgba_product`（原图 RGB + alpha，RGB 不重采样）；`/shadow` 生成接触阴影 RGBA；`/blend_diff` 差分出仅阴影/光效层（阶段 C 用）
+- **`host.jsx` 加 `buildSceneGroup`**：三层编组、正片叠底、不透明度、只平移不缩放产品层、单层失败不拖垮整组
+- **面板「产品配景」区**：素材三来源、机位/主光向可覆盖、阴影强度、场景补充、可编辑机位 JSON、「分析机位」与「生成配景并编组」；「AI 光影统一融合」按钮预留待阶段 C
+- 版本全套同步到 `0.17.0`（manifest / `?v=` / HOST_VER / HOST_EXPECT）
 
 **v0.16.20**（代码审查遗留边界）
 

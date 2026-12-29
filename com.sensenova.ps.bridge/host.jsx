@@ -4,7 +4,7 @@
    所有函数返回字符串（JSON 或状态码），供面板 evalScript 调用
    ============================================================ */
 
-var HOST_VER = '0.16.20';
+var HOST_VER = '0.17.0';
 
 function _jstr(s) {
     return '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')
@@ -644,6 +644,61 @@ function placeSplitLayers(itemsJson) {
 
         return _json({ ok: 1, n: made.length, group: grp.name,
             ai: aiLog.join(' | '), warns: warns.join(' | ') });
+    });
+}
+
+/* ===== v0.17 模块一：产品配景三层编组 =====
+   真实商品像素绝不重采样：产品层与阴影层只 translate，不 resize；
+   只有 AI 生成的背景层允许 fit 到画布。每层失败不拖垮整组。 */
+function buildSceneGroup(payloadJson) {
+    return _wrap(function () {
+        if (!app.documents.length) return '{"ok":0,"msg":"没有打开的文档"}';
+        var doc = app.activeDocument;
+        var srcLayer = doc.activeLayer;
+        var p = null;
+        try { p = eval('(' + payloadJson + ')'); } catch (e0) { p = null; }
+        if (!p || !p.layers || !p.layers.length) return '{"ok":0,"msg":"没有配景图层"}';
+        var made = [], names = [], i, spec, f, d, l, b, cw, chh, tx, ty;
+        for (i = 0; i < p.layers.length; i++) {
+            spec = p.layers[i];
+            f = new File(spec.path);
+            if (!f.exists) continue;
+            try {
+                d = app.open(f);
+                l = d.activeLayer.duplicate(doc);
+                d.close(SaveOptions.DONOTSAVECHANGES);
+                doc.activeLayer = l;
+                try { l.isBackgroundLayer = false; } catch (eB0) { }
+                l.name = String(spec.name || ('层 ' + (i + 1)));
+                b = l.bounds;
+                cw = b[2].as('px') - b[0].as('px');
+                chh = b[3].as('px') - b[1].as('px');
+                if (spec.fit && cw > 1 && chh > 1 && spec.w > 0 && spec.h > 0) {
+                    l.resize(spec.w / cw * 100, spec.h / chh * 100, AnchorPosition.TOPLEFT);
+                    b = l.bounds;
+                }
+                tx = (typeof spec.x === 'number') ? spec.x - b[0].as('px') : 0;
+                ty = (typeof spec.y === 'number') ? spec.y - b[1].as('px') : 0;
+                if (tx || ty) l.translate(tx, ty);
+                if (spec.blend === 'multiply') {
+                    try { l.blendMode = BlendMode.MULTIPLY; } catch (eB1) { }
+                }
+                if (typeof spec.opacity === 'number') {
+                    l.opacity = Math.max(0, Math.min(100, spec.opacity));
+                }
+                made.push(l);
+                names.push(l.name);
+            } catch (eL) { }
+        }
+        if (!made.length) return '{"ok":0,"msg":"没有成功放置的图层"}';
+        var grp = doc.layerSets.add();
+        grp.name = String(p.group || '产品配景');
+        for (i = 0; i < made.length; i++) {
+            try { made[i].move(grp, ElementPlacement.INSIDE); } catch (eM) { }
+        }
+        grp.visible = true;
+        if (p.hideSrc) { try { srcLayer.visible = false; } catch (eH) { } }
+        return _json({ ok: 1, n: made.length, group: grp.name, layers: names.join(' | ') });
     });
 }
 

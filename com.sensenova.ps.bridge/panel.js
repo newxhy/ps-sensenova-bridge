@@ -1,5 +1,5 @@
 /* ============================================================
-   日日新 · 生图回填 v0.16.20
+   日日新 · 生图回填 v0.17.0
    面板 → Node(https) → 日日新 API → 本地 PNG → PS(JSX) 智能对象回填
    ============================================================ */
 (function () {
@@ -3001,6 +3001,187 @@
     } catch (e) { }
   }
 
+  // ---------- v0.17 模块一：产品配景（抠图 → 机位分析 → 空场景 → 三层编组）----------
+  var scene = { filePath: '', dna: null };
+
+  function scenePost(path, obj, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      var body = JSON.stringify(obj);
+      var req = http.request({
+        host: '127.0.0.1', port: 17862, path: path, method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
+      }, function (res) {
+        var buf = '';
+        res.on('data', function (c) { buf += c; });
+        res.on('end', function () {
+          try {
+            var j = JSON.parse(buf);
+            if (!j.ok) reject(new Error(j.msg || '本地服务出错'));
+            else resolve(j);
+          } catch (eP) { reject(new Error('本地服务返回异常: ' + buf.slice(0, 140))); }
+        });
+      });
+      req.setTimeout(timeoutMs || 180000, function () { req.destroy(new Error('本地服务超时')); });
+      req.on('error', function (eR) {
+        reject(new Error('本地服务未就绪（先双击 start_biref.cmd）：' + eR.message));
+      });
+      req.write(body); req.end();
+    });
+  }
+  function sceneTmp(suffix) { return pathMod.join(state.tmp || os.tmpdir(), 'sc_' + Date.now() + '_' + suffix); }
+  function sceneKit() { return window.SNBScene || null; }
+
+  async function sceneSourcePath() {
+    var src = String($('scSource').value || 'layer');
+    if (src === 'file') {
+      if (!scene.filePath || !fs.existsSync(scene.filePath)) throw new Error('先点「选文件…」选一张产品图');
+      return scene.filePath;
+    }
+    if (src === 'ref') {
+      if (!state.ref) throw new Error('先在「＋ 导入图片」里导入一张产品图');
+      return state.ref.path;
+    }
+    var er = await exportRefOnly('document', 2048);
+    if (!er.ok || !er.ref) throw new Error('导出当前图层失败：' + (er.msg || '未知错误'));
+    return er.ref.path;
+  }
+
+  function sceneOverrides(dna) {
+    var a = String($('scAngle').value || 'auto'), l = String($('scLight').value || 'auto');
+    if (a !== 'auto') dna.camera_angle = a;
+    if (l !== 'auto') dna.light_direction = l;
+    return dna;
+  }
+  async function analyzeShotDNA(src) {
+    var K = sceneKit();
+    if (!K) throw new Error('scene-kit.js 没加载：关面板重开');
+    var im = await imageForEdit(fs.readFileSync(src));
+    if (!im) throw new Error('产品图读不出来');
+    setStatus('正在分析机位与光向…');
+    var out = await chatCall([
+      { role: 'system', content: K.SHOT_SYSTEM },
+      { role: 'user', content: [
+        { type: 'text', text: '分析这张产品图的品类、主色、材质、机位、主光向、适合场景与留白位置，按格式输出 JSON。' },
+        { type: 'image_url', image_url: { url: im.url } }
+      ] }
+    ], 1200, { model: PLAN_MODEL, noThink: true, tag: 'scene-dna' });
+    var raw = String(out.text || '');
+    var m = raw.match(/\{[\s\S]*\}/);
+    var dna = m ? K.validateShotDNA(m[0]) : null;
+    if (!dna) throw new Error('机位分析没给出合法 JSON：' + raw.slice(0, 120));
+    dna = sceneOverrides(dna);
+    scene.dna = dna;
+    $('scDna').value = JSON.stringify(dna, null, 2);
+    $('scDnaBox').open = true;
+    logLine('scene dna ' + dna.category + ' ' + dna.camera_angle + ' ' + dna.light_direction);
+    return dna;
+  }
+  function sceneDnaFromUI() {
+    var K = sceneKit();
+    if (!K) return null;
+    var txt = String($('scDna').value || '').trim();
+    var dna = txt ? K.validateShotDNA(txt) : (scene.dna || null);
+    return dna ? sceneOverrides(dna) : null;
+  }
+
+  async function sceneAnalyze() {
+    if (state.busy) return;
+    setBusy(true);
+    try {
+      if (!state.tmp) state.tmp = String(await hostEval('tempDir()', 6000));
+      var src = await sceneSourcePath();
+      var dna = await analyzeShotDNA(src);
+      $('scState').textContent = dna.category + ' · ' + dna.camera_angle + ' · 主光' + dna.light_direction;
+      setStatus('机位分析完成，可编辑 JSON 后点「生成配景并编组」', 'ok');
+    } catch (e) {
+      logLine('scene analyze err ' + (e && e.message));
+      setStatus('机位分析失败：' + (e && e.message), 'bad');
+    } finally { setBusy(false); }
+  }
+
+  async function sceneRun() {
+    if (state.busy) return;
+    if (!state.key) { setStatus('先填 API Key', 'bad'); return; }
+    setBusy(true);
+    var t0 = Date.now();
+    var tick = setInterval(function () {
+      if (statusKind) return;
+      $('status').textContent = statusBase + ' · ' + Math.round((Date.now() - t0) / 1000) + 's';
+    }, 1000);
+    try {
+      var K = sceneKit();
+      if (!K) throw new Error('scene-kit.js 没加载：关面板重开');
+      if (!state.tmp) state.tmp = String(await hostEval('tempDir()', 6000));
+      if (!(await refreshInfo())) throw new Error('没有打开的文档');
+      var src = await sceneSourcePath();
+      var dna = sceneDnaFromUI() || await analyzeShotDNA(src);
+      var strength = parseInt($('scStrength').value, 10);
+      if (!isFinite(strength)) strength = 55;
+      strength = Math.max(0, Math.min(100, strength));
+      var sp = K.shadowParams(dna.light_direction, strength);
+
+      setStatus('正在抠图（BiRefNet-lite）…');
+      var alphaPath = sceneTmp('alpha.png'), productPath = sceneTmp('product.png');
+      var seg = await scenePost('/segment', {
+        image: src, mode: 'full', out_alpha: alphaPath, out_rgba_product: productPath
+      });
+      if (!seg.out_rgba_product) throw new Error('抠图没产出透明产品图');
+      logLine('scene segment fg=' + seg.fg_ratio + ' ' + seg.width + 'x' + seg.height);
+
+      setStatus('正在生成接触阴影…');
+      var shadowPath = sceneTmp('shadow.png');
+      await scenePost('/shadow', {
+        alpha: alphaPath, light_direction: dna.light_direction,
+        strength: strength, out_shadow: shadowPath
+      });
+
+      setStatus('正在生成匹配空场景（U1.6）…');
+      var prompt = K.buildBackgroundPrompt(dna, {
+        extra: String($('scScene').value || ''),
+        text_zone: dna.negative_space_hint || 'top'
+      });
+      var bres = await apiPost('generations', {
+        model: MODEL, prompt: prompt, n: 1,
+        watermark: state.watermark, prompt_extend: false,
+        response_format: 'b64_json',
+        size: legalApiSize(state.doc.w, state.doc.h)
+      });
+      var item = bres && bres.data && bres.data[0];
+      if (!item) throw new Error('背景生成没有返回图片');
+      var bbuf = item.b64_json ? Buffer.from(item.b64_json, 'base64') : await downloadBinary(item.url);
+      if (!isImageBuf(bbuf)) throw new Error('背景图片数据异常');
+      var bgPath = sceneTmp('bg' + imageExt(bbuf));
+      fs.writeFileSync(bgPath, bbuf);
+
+      var pd = pngDim(fs.readFileSync(productPath)).split('x');
+      var pw = parseInt(pd[0], 10) || seg.width, ph = parseInt(pd[1], 10) || seg.height;
+      var docW = state.doc.w, docH = state.doc.h;
+      var px = Math.round((docW - pw) / 2), py = Math.round((docH - ph) / 2);
+      var layers = [
+        { path: bgPath, name: '背景层 · AI 空场景', fit: true, x: 0, y: 0, w: docW, h: docH },
+        { path: shadowPath, name: '接触阴影层 · ' + dna.light_direction,
+          x: px, y: py, blend: 'multiply', opacity: sp.opacity },
+        { path: productPath, name: '产品层 · 实拍原像素', x: px, y: py }
+      ];
+      var raw = await hostEval('buildSceneGroup(' + JSON.stringify(JSON.stringify({
+        layers: layers, group: '产品配景 · ' + dna.category, hideSrc: true
+      })) + ')', 90000);
+      var r = parse(raw);
+      if (!r || !r.ok) throw new Error('PS 编组失败：' + String(raw).slice(0, 140));
+      $('scState').textContent = r.n + ' 层 · ' + r.group;
+      logLine('scene ok ' + r.layers + ' bg ' + pngDim(bbuf) + ' product ' + pw + 'x' + ph + ' no-resize');
+      setStatus('配景完成：组「' + r.group + '」· ' + r.n + ' 层（产品原像素未缩放）· ' +
+        ((Date.now() - t0) / 1000).toFixed(1) + 's', 'ok');
+      refreshInfo();
+    } catch (e) {
+      logLine('scene err ' + (e && e.message ? e.message : e));
+      setStatus('产品配景失败：' + (e && e.message ? e.message : e), 'bad');
+    } finally {
+      clearInterval(tick);
+      setBusy(false);
+    }
+  }
+
   // ---------- 启动 ----------
   async function boot() {
     loadKey();
@@ -3030,7 +3211,7 @@
     // ExtendScript 全局会残留旧函数，若 eval 失败必须显式暴露，否则会继续跑旧提取代码报「非法参数」
     var ext = '';
     try { ext = String(window.__adobe_cep__.getSystemPath('extension')).replace(/\\/g, '/'); } catch (e) { }
-    var HOST_EXPECT = '0.16.20';
+    var HOST_EXPECT = '0.17.0';
     if (ext) {
       EXT = ext;
       var evRet = await hostEval('$.evalFile(File(' + JSON.stringify(ext + '/host.jsx') + '))', 20000);
@@ -3084,6 +3265,17 @@
     for (var ci = 0; ci < copyInputs.length; ci++) copyInputs[ci].addEventListener('input', applyCopy);
     $('selfFix').onchange = function () { state.selfFix = $('selfFix').checked; };
     $('fixRedraw').onclick = fixRedraw;
+    $('scPick').onclick = function () { $('scFile').click(); };
+    $('scFile').onchange = function () {
+      var f = $('scFile').files && $('scFile').files[0];
+      scene.filePath = f && f.path ? String(f.path) : '';
+      if (scene.filePath) {
+        $('scSource').value = 'file';
+        setStatus('产品图：' + pathMod.basename(scene.filePath), 'ok');
+      } else if (f) setStatus('取不到本地文件路径，请改用「已导入的参考图」', 'bad');
+    };
+    $('scAnalyze').onclick = sceneAnalyze;
+    $('scRun').onclick = sceneRun;
     $('originToggle').onclick = toggleOrigin;
     $('originRestore').onclick = restoreOrigin;
     $('runCancel').onclick = cancelRun;

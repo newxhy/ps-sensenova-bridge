@@ -2,9 +2,11 @@
 """
 biref_segment.py —— 图像到图层统一本地服务（v0.16.4）
 
-一个端口同时提供两个引擎：
+一个端口同时提供多个引擎：
   POST /segment     BiRefNet-lite 像素级主体蒙版（替代 VLM 手画多边形）
   POST /background  U1.6 Lite 免费 API 背景重建（clean 干净底 / scene 去叠加层场景底）
+  POST /shadow      v0.17 产品 alpha → 接触阴影 RGBA（按主光向偏移 + 模糊）
+  POST /blend_diff  v0.17 融合图差分 → 仅阴影/光效 RGBA 层
 
 启动：双击 start_biref.cmd，或 python biref_segment.py [port]   默认 127.0.0.1:17862
 """
@@ -303,6 +305,47 @@ def rebuild_background(pil, mode="clean", hint="", target=None):
     return bg
 
 
+def build_shadow(alpha, light="left", strength=55):
+    """产品 alpha → 接触阴影 RGBA：按主光向偏移 + 高斯模糊。
+    输出只有黑色 + alpha，PS 里设正片叠底并调不透明度即可；不碰产品像素。"""
+    import cv2
+    a = np.asarray(alpha.convert("L"), dtype=np.float32) / 255.0
+    H, W = a.shape
+    s = max(0.0, min(100.0, float(strength)))
+    dx, dy = 0.0, 4.0
+    if light == "left": dx, dy = 14.0, 6.0
+    elif light == "right": dx, dy = -14.0, 6.0
+    elif light == "top": dx, dy = 0.0, 14.0
+    elif light == "back": dx, dy = 0.0, 20.0
+    # 光越强影子越短，按强度略收偏移
+    k = 0.6 + s / 100.0 * 0.6
+    sh = cv2.warpAffine(a, np.float32([[1, 0, dx * k], [0, 1, dy * k]]), (W, H), borderValue=0)
+    sh = cv2.GaussianBlur(sh, (0, 0), 6 + s * 0.16)
+    # 贴地感：下半部略强，避免整只产品被一圈均匀黑晕包住
+    yy = np.linspace(0.72, 1.0, H, dtype=np.float32)[:, None]
+    sh = np.clip(sh * yy * (0.6 + s / 100.0 * 0.7), 0, 1)
+    a8 = (sh * 255).astype(np.uint8)
+    black = np.zeros((H, W, 3), dtype=np.uint8)
+    return Image.fromarray(np.dstack([black, a8]), "RGBA")
+
+
+def blend_diff(composite, fused, mode="all"):
+    """AI 融合图 vs 原合成图的差分 → 仅阴影/光效 RGBA 层（ComfyUI_LayerStyle 差分思路）。
+    mode=shadow 只保留变暗部分（接触阴影 / AO），便于设计师随时开关对比。"""
+    import cv2
+    a = np.asarray(Image.open(composite).convert("RGB")).astype(np.int16)
+    b = np.asarray(Image.open(fused).convert("RGB")).astype(np.int16)
+    if b.shape != a.shape:
+        b = cv2.resize(b.astype(np.float32), (a.shape[1], a.shape[0])).astype(np.int16)
+    if mode == "shadow":
+        d = np.clip(a.mean(axis=2) - b.mean(axis=2), 0, 255)
+    else:
+        d = np.abs(b - a).max(axis=2)
+    d = cv2.GaussianBlur(d.astype(np.uint8), (0, 0), 1)
+    rgb = np.clip(b, 0, 255).astype(np.uint8)
+    return Image.fromarray(np.dstack([rgb, d]), "RGBA")
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -326,15 +369,49 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length", "0"))
             req = json.loads(self.rfile.read(n).decode("utf-8"))
-            src = req.get("image")
-            if not src or not os.path.exists(src):
-                raise ValueError("image 不存在: " + str(src))
-            pil = Image.open(src).convert("RGB")
             target = req.get("target_size")
             if target and len(target) == 2:
                 target = (int(target[0]), int(target[1]))
             else:
                 target = None
+
+            # v0.17 模块一：产品 alpha → 接触阴影层（不吃真实商品像素）
+            if self.path.startswith("/shadow"):
+                ap = req.get("alpha")
+                if ap and os.path.exists(ap):
+                    alpha = Image.open(ap).convert("L")
+                else:
+                    s0 = req.get("image")
+                    if not s0 or not os.path.exists(s0):
+                        raise ValueError("shadow 需要 alpha 或 image")
+                    a8, _ = segment(Image.open(s0).convert("RGB"), None, "full", 0, None)
+                    alpha = Image.fromarray(a8, "L")
+                if target:
+                    alpha = alpha.resize(target, Image.LANCZOS)
+                sh = build_shadow(alpha, req.get("light_direction") or "left",
+                                  float(req.get("strength") or 55))
+                out = req.get("out_shadow") or "snb_shadow_%d.png" % int(time.time() * 1000)
+                os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+                sh.save(out)
+                self._send({"ok": True, "out_shadow": out, "width": sh.width, "height": sh.height})
+                return
+
+            # v0.17 模块二预备：融合差分 → 仅阴影/光效 RGBA 层
+            if self.path.startswith("/blend_diff"):
+                c, f = req.get("composite"), req.get("fused")
+                if not c or not f or not os.path.exists(c) or not os.path.exists(f):
+                    raise ValueError("composite / fused 不存在")
+                d = blend_diff(c, f, req.get("diff_mode") or "all")
+                out = req.get("out_diff") or "snb_diff_%d.png" % int(time.time() * 1000)
+                os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+                d.save(out)
+                self._send({"ok": True, "out_diff": out, "width": d.width, "height": d.height})
+                return
+
+            src = req.get("image")
+            if not src or not os.path.exists(src):
+                raise ValueError("image 不存在: " + str(src))
+            pil = Image.open(src).convert("RGB")
             if self.path.startswith("/segment"):
                 bbox = req.get("bbox")
                 bbox = [float(v) for v in bbox] if bbox and len(bbox) == 4 else None
@@ -354,6 +431,14 @@ class Handler(BaseHTTPRequestHandler):
                     os.makedirs(os.path.dirname(os.path.abspath(mp)), exist_ok=True)
                     Image.fromarray(np.dstack([white, a8]), "RGBA").save(mp)
                     res["out_rgba_mask"] = mp
+                # v0.17 产品配景：原图 RGB + BiRefNet alpha，RGB 一个像素都不重采样
+                if req.get("out_rgba_product"):
+                    pp = req["out_rgba_product"]
+                    os.makedirs(os.path.dirname(os.path.abspath(pp)), exist_ok=True)
+                    rgb = np.asarray(pil) if pil.size == (a8.shape[1], a8.shape[0]) \
+                        else np.asarray(pil.resize((a8.shape[1], a8.shape[0]), Image.LANCZOS))
+                    Image.fromarray(np.dstack([rgb, a8]), "RGBA").save(pp)
+                    res["out_rgba_product"] = pp
                 self._send(res)
             elif self.path.startswith("/background"):
                 bg = rebuild_background(pil, req.get("bg_mode") or "clean",

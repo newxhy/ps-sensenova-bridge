@@ -46,6 +46,9 @@ tools/qa/u15_v2_*.png
 tools/qa/_check_mask*.py
 tools/qa/splitter_mask_ps_test.jsx
 
+# 本地临时测试目录
+tools/qa/_tmp_*/
+
 # Python 缓存
 __pycache__/
 *.pyc

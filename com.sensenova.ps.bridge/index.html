@@ -11,7 +11,7 @@
   <header class="hdr">
     <span class="brand">日日新<b>生图回填</b></span>
     <span class="dot" id="dot"></span>
-    <span class="ver">v0.16.20</span>
+    <span class="ver">v0.17.0</span>
   </header>
 
   <section class="block">
@@ -174,7 +174,7 @@
 
   <section class="block" id="smartSplit">
     <div class="row">
-      <span class="label">图像到图层 · 元素提取 <span class="ver">v0.16.20</span></span>
+      <span class="label">图像到图层 · 元素提取 <span class="ver">v0.17.0</span></span>
       <span class="spacer"></span>
       <span class="hint" id="ssState">—</span>
     </div>
@@ -221,15 +221,69 @@
     <div class="hint" id="ssHint">像素蒙版档：点「识别并提取」一次完成 识别 → BiRefNet-lite 软边 / PS AI / 矩形兜底 → 原图像素回写。小号印刷体（两侧英文、括号小字、副标题）默认打成可编辑活字层；手写毛笔字/艺术大字（POP / THE MOMENT 等）不拆层，按原像素回贴到背景层，保住原字体。想先看清单勾选就点「仅预览」。底选「保留原图（原场景）」时山/背景纸等背景类也各成 1 层；底选「空背景」时背景类合并为 1 个 U1.6 重绘的空底层。需先运行 start_biref.cmd。</div>
   </section>
 
+  <section class="block" id="sceneKit">
+    <div class="row">
+      <span class="label">产品配景 <span class="ver">v0.17.0</span></span>
+      <span class="spacer"></span>
+      <span class="hint" id="scState">—</span>
+    </div>
+    <div class="row">
+      <select id="scSource" class="num" title="产品图来源">
+        <option value="layer" selected>当前选中图层</option>
+        <option value="ref">已导入的参考图</option>
+        <option value="file">本地上传产品图</option>
+      </select>
+      <button id="scPick" class="ghost" title="选择本地产品图">选文件…</button>
+      <input id="scFile" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+      <span class="spacer"></span>
+      <button id="scAnalyze" class="ghost" title="只分析机位/光向/材质，输出可编辑 JSON，不出图">分析机位</button>
+    </div>
+    <div class="row">
+      <label class="chk" title="自动＝用视觉模型结果；手动可覆盖机位">机位
+        <select id="scAngle" class="num">
+          <option value="auto" selected>自动</option>
+          <option value="eye-level">平视</option>
+          <option value="45-deg">45° 俯视</option>
+          <option value="top-down">正俯拍</option>
+          <option value="low-angle">仰拍</option>
+        </select>
+      </label>
+      <label class="chk" title="背景主光向与阴影偏移共用这个值">主光
+        <select id="scLight" class="num">
+          <option value="auto" selected>自动</option>
+          <option value="left">左</option>
+          <option value="right">右</option>
+          <option value="top">顶</option>
+          <option value="front">正面</option>
+          <option value="back">逆光</option>
+        </select>
+      </label>
+      <label class="chk">阴影强度 <input id="scStrength" class="num" type="number" min="0" max="100" step="5" value="55" /></label>
+    </div>
+    <div class="row">
+      <input id="scScene" class="search" type="text" spellcheck="false" placeholder="场景补充（可空），例如：浅灰水泥台面、晨光" />
+    </div>
+    <details id="scDnaBox">
+      <summary>机位分析 JSON（可编辑，生成前会重新校验）</summary>
+      <textarea id="scDna" class="prompt" rows="6" spellcheck="false" placeholder="点「分析机位」后这里出现结构化 JSON；可手动改机位/光向/配色"></textarea>
+    </details>
+    <div class="row">
+      <button id="scRun" class="primary grow" title="抠图 → 分析机位 → U1.6 生成空场景 → PS 三层编组（背景 / 接触阴影 / 产品原像素）">生成配景并编组</button>
+      <button id="scFuse" class="ghost" disabled title="AI 光影统一融合（模块二，阶段 C 开放）">AI 光影统一融合</button>
+    </div>
+    <div class="hint">产品层用 BiRefNet-lite 蒙版 + 原图像素，<b>只平移不缩放</b>；阴影层按主光向偏移并设正片叠底；背景为 U1.6 生成的空场景，提示词强制同机位同光向、中心与文案槽位留空、禁止任何文字水印。需先运行 start_biref.cmd。</div>
+  </section>
+
   <footer class="status" id="status">正在连接 Photoshop…</footer>
 </div>
 <div id="viewer" hidden>
   <img id="viewerImg" alt="生成结果原尺寸" />
   <div class="viewer-hint">1:1 原尺寸 · 点击任意处关闭</div>
 </div>
-<script src="./styles/catalog-styles.js?v=0.16.20"></script>
-<script src="./splitter.js?v=0.16.20"></script>
-<script src="./splitter-ui.js?v=0.16.20"></script>
-<script src="./panel.js?v=0.16.20"></script>
+<script src="./styles/catalog-styles.js?v=0.17.0"></script>
+<script src="./scene-kit.js?v=0.17.0"></script>
+<script src="./splitter.js?v=0.17.0"></script>
+<script src="./splitter-ui.js?v=0.17.0"></script>
+<script src="./panel.js?v=0.17.0"></script>
 </body>
 </html>

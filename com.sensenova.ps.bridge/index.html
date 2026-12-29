@@ -11,7 +11,7 @@
   <header class="hdr">
     <span class="brand">日日新<b>生图回填</b></span>
     <span class="dot" id="dot"></span>
-    <span class="ver">v0.16.18</span>
+    <span class="ver">v0.16.19</span>
   </header>
 
   <section class="block">
@@ -119,9 +119,14 @@
       <span class="spacer"></span>
       <span class="hint">改这里自动替换提示词里的 [占位符]</span>
     </div>
-    <input id="copyMain" class="search" type="text" spellcheck="false" placeholder="主标题，例如：秦岭丰收季" />
-    <input id="copySub" class="search" type="text" spellcheck="false" placeholder="副标题，例如：源自上古泰国 · 商五马古方" />
-    <input id="copySell" class="search" type="text" spellcheck="false" placeholder="卖点，用、分隔，例如：只取23-29岁果树、历经996道工序" />
+    <input id="copyMain" class="search" type="text" spellcheck="false" data-ph="[主标题]" placeholder="主标题，例如：秦岭丰收季" />
+    <input id="copySub" class="search" type="text" spellcheck="false" data-ph="[副标题]" placeholder="副标题，例如：源自上古泰国 · 商五马古方" />
+    <input id="copySell" class="search" type="text" spellcheck="false" placeholder="卖点，用、分隔，最多 4 条，例如：只取23-29岁果树、历经996道工序、原产地直发" />
+    <input id="copyProduct" class="search" type="text" spellcheck="false" data-ph="[产品]" placeholder="产品名，例如：宽口径玻璃奶瓶" />
+    <input id="copyPrice" class="search" type="text" spellcheck="false" data-ph="[价格]" placeholder="价格数字，例如：199" />
+    <input id="copyDate" class="search" type="text" spellcheck="false" data-ph="[日期]" placeholder="日期，例如：11.11 0点开抢" />
+    <input id="copyTone" class="search" type="text" spellcheck="false" data-ph="[配色],[底色],[背景材质]" placeholder="配色 / 底色 / 背景材质，例如：橙红撞色" />
+    <input id="copyFont" class="search" type="text" spellcheck="false" data-ph="[字体风格，例如超粗无衬线／手写体]" placeholder="字体风格，例如：超粗无衬线" />
   </section>
 
   <section class="block">
@@ -169,7 +174,7 @@
 
   <section class="block" id="smartSplit">
     <div class="row">
-      <span class="label">图像到图层 · 元素提取 <span class="ver">v0.16.18</span></span>
+      <span class="label">图像到图层 · 元素提取 <span class="ver">v0.16.19</span></span>
       <span class="spacer"></span>
       <span class="hint" id="ssState">—</span>
     </div>
@@ -222,9 +227,9 @@
   <img id="viewerImg" alt="生成结果原尺寸" />
   <div class="viewer-hint">1:1 原尺寸 · 点击任意处关闭</div>
 </div>
-<script src="./styles/catalog-styles.js?v=0.16.18"></script>
-<script src="./splitter.js?v=0.16.18"></script>
-<script src="./splitter-ui.js?v=0.16.18"></script>
-<script src="./panel.js?v=0.16.18"></script>
+<script src="./styles/catalog-styles.js?v=0.16.19"></script>
+<script src="./splitter.js?v=0.16.19"></script>
+<script src="./splitter-ui.js?v=0.16.19"></script>
+<script src="./panel.js?v=0.16.19"></script>
 </body>
 </html>

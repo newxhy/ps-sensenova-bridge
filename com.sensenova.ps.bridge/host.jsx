@@ -4,7 +4,7 @@
    所有函数返回字符串（JSON 或状态码），供面板 evalScript 调用
    ============================================================ */
 
-var HOST_VER = '0.16.18';
+var HOST_VER = '0.16.19';
 
 function _jstr(s) {
     return '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')

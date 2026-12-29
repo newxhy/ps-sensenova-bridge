@@ -1,5 +1,5 @@
 /* ============================================================
-   日日新 · 生图回填 v0.13.1
+   日日新 · 生图回填 v0.16.19
    面板 → Node(https) → 日日新 API → 本地 PNG → PS(JSX) 智能对象回填
    ============================================================ */
 (function () {
@@ -146,6 +146,27 @@
       }
     } catch (e) { }
     return '?';
+  }
+
+  // 返回图校验：按文件头认 PNG / JPEG / WebP，别再用「≥20000 字节」猜
+  // （错误响应体够长也会过关；U1.6 偶尔返回 WebP，只认 PNG 会误杀）
+  function imageMime(buf) {
+    if (!buf || buf.length < 24) return '';
+    if (buf[0] === 0x89 && buf.toString('ascii', 1, 4) === 'PNG') return 'image/png';
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+    if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+    return '';
+  }
+  function isImageBuf(buf) { return !!imageMime(buf) && buf.length >= 1024; }
+
+  // 视觉模型判定是否真给了纠错意见：FIX_SYSTEM 要求「…改为…」，但模型常写成
+  // 「应为」「需修正」「纠正为」，或只给带坐标的 critique；宽松匹配 + 排除「无」
+  function hasFixCritique(c) {
+    var s = String(c || '').trim();
+    if (!s || /^无[。.！!、\s]*$/.test(s)) return false;
+    if (/^(没有|未发现|无错误|无问题|没问题|无需|OK|ok)[\s，,。.:：]*$/.test(s)) return false;
+    return /(改为|改成|应为|应是|需修正|需改为|纠正|更正|替换为|错字|乱码|缺笔|重复字|被裁断|不一致)/.test(s) ||
+      /\[\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\]/.test(s);
   }
 
   // ---------- 自动对齐：模型重绘会让内容轻微缩放/平移，回填前用配准把生成图对回参考图 ----------
@@ -1199,7 +1220,11 @@
           return;
         }
         cleanOut();
-        if (buf.length < 20000) { settled = true; reject(new Error('图片数据异常（' + buf.length + ' 字节）')); return; }
+        if (!isImageBuf(buf)) {
+          settled = true;
+          reject(new Error('图片数据异常（' + (buf ? buf.length : 0) + ' 字节，文件头不是图片）'));
+          return;
+        }
         settled = true;
         resolve(buf);
       });
@@ -1483,18 +1508,26 @@
       (s.needs > 1 ? ' · 模板需 ' + s.needs + ' 张图，当前只送 1 张' : '') + ' · 可「撤销填入」', 'ok');
   }
 
-  // 用文案输入框替换模板里的 [主标题]/[副标题]/[卖点N]
+  // 用「海报文案」输入框替换模板里的方括号占位符。
+  // data-ph 可写多个占位符（英文逗号分隔），新增占位符只改 index.html 不用动这里；
+  // [卖点N] 单独按「、」分隔的第 N 条替换，poster-02 的 [卖点4] 也能吃到。
   function applyCopy() {
     if (!state.copyTpl) return;
     var v = state.copyTpl;
-    var main = String($('copyMain').value || '').trim();
-    var sub = String($('copySub').value || '').trim();
+    var fields = $('copyBlock').querySelectorAll('input[data-ph]');
+    for (var k = 0; k < fields.length; k++) {
+      var val = String(fields[k].value || '').trim();
+      if (!val) continue;
+      var phs = String(fields[k].getAttribute('data-ph') || '').split(',');
+      for (var p = 0; p < phs.length; p++) {
+        var ph = phs[p].trim();
+        if (ph) v = v.split(ph).join(val);
+      }
+    }
     var sell = String($('copySell').value || '').replace(/[、,，]/g, String.fromCharCode(10)).split(String.fromCharCode(10))
       .map(function (x) { return x.trim(); })
       .filter(function (x) { return x; });
-    if (main) v = v.split('[主标题]').join(main);
-    if (sub) v = v.split('[副标题]').join(sub);
-    for (var i = 0; i < 3; i++) if (sell[i]) v = v.split('[卖点' + (i + 1) + ']').join(sell[i]);
+    for (var i = 0; i < 4; i++) if (sell[i]) v = v.split('[卖点' + (i + 1) + ']').join(sell[i]);
     var ta = $('prompt');
     ta.value = v;
     $('pLen').textContent = v.length + ' 字';
@@ -2401,49 +2434,45 @@
     }
   }
 
-  // 生成后自检：视觉模型找文字错误 → 带修正意见重生成一次
-  async function selfCorrect(buf, prompt, body) {
+  // 生成后自检：视觉模型找文字错误 → 以「刚出的草稿图」为底 /images/edits 重绘一次。
+  // 文生图也不能退回 generations 只拼修正词（构图会整个变掉），图生图也不能重发最初参考图。
+  async function selfCorrect(buf, prompt) {
     try {
-      var b64 = buf.toString('base64');
-      var url = b64.length <= 8 * 1024 * 1024 ? ('data:image/png;base64,' + b64) : null;
-      if (!url) {
-        var tf = pathMod.join(state.tmp, 'fixsrc_' + Date.now() + '.png');
-        fs.writeFileSync(tf, buf);
-        var j = await refJpeg(tf, 1600);
-        url = j ? j.url : null;
-      }
-      if (!url) return null;
+      var im = await imageForEdit(buf);
+      if (!im) { logLine('selffix skip: draft image unusable'); return null; }
       setStatus('正在自检画面文字…');
       var out = await chatCall([
         { role: 'system', content: FIX_SYSTEM },
         { role: 'user', content: [
           { type: 'text', text: '原提示词要求：' + prompt + '。检查这张图的文字是否符合要求；没问题输出：无' },
-          { type: 'image_url', image_url: { url: url } }
+          { type: 'image_url', image_url: { url: im.url } }
         ] }
       ], 900);
       var crit = String(out.text || '').trim();
-      if (!crit || crit === '无' || crit.indexOf('改为') < 0) {
+      if (!hasFixCritique(crit)) {
         logLine('selffix: clean');
         return null;
       }
       logLine('selffix crit: ' + crit.replace(/\s+/g, ' ').slice(0, 200));
-      setStatus('自修正：发现文字问题，正在重新生成…');
+      setStatus('自修正：发现文字问题，正在按草稿图修正…');
+      var dim = pngDim(buf).split('x');
+      var dW = parseInt(dim[0], 10) || 0, dH = parseInt(dim[1], 10) || 0;
       var body2 = {
         model: MODEL,
         prompt: prompt + '。【修正意见】' + crit + '。只修正上述文字，其余构图、光影、材质、位置保持不变。',
         n: 1,
         watermark: state.watermark,
         prompt_extend: false,
-        response_format: 'b64_json'
+        response_format: 'b64_json',
+        images: [{ image_url: im.url }],
+        size: (dW > 0 && dH > 0) ? legalApiSize(dW, dH) : 'auto'
       };
-      if (body && body.images) body2.images = body.images;
-      if (body && body.size) body2.size = body.size;
-      var res = await apiPostPath(body && body.images ? '/v1/images/edits' : '/v1/images/generations', body2);
+      var res = await apiPostPath('/v1/images/edits', body2);
       var item = res && res.data && res.data[0];
       if (!item) return null;
       var buf2 = item.b64_json ? Buffer.from(item.b64_json, 'base64') : await downloadBinary(item.url);
-      if (!buf2 || buf2.length < 20000) return null;
-      logLine('selffix ok ' + pngDim(buf2));
+      if (!isImageBuf(buf2)) { logLine('selffix: bad fixed image'); return null; }
+      logLine('selffix ok ' + pngDim(buf2) + ' edits on draft');
       return { buf: buf2, crit: crit };
     } catch (e) {
       logLine('selffix err ' + (e && e.message));
@@ -2464,17 +2493,19 @@
     }, 1000);
     try {
       setStatus('正在对照原提示词检查文字…');
-      var b64 = fs.readFileSync(state.lastShot.path).toString('base64');
-      var url = 'data:image/png;base64,' + b64;
+      var shot = state.lastShot;
+      // 和自检修正同一条压缩兜底：2048 PNG 直接塞 data URL 容易撞接口 10MB 上限
+      var im = await imageForEdit(fs.readFileSync(shot.path));
+      if (!im) throw new Error('上一版成图读取失败');
       var out = await chatCall([
         { role: 'system', content: FIX_SYSTEM },
         { role: 'user', content: [
           { type: 'text', text: '原提示词要求：' + state.lastPrompt + '。检查这张图的文字是否符合要求；没问题输出：无' },
-          { type: 'image_url', image_url: { url: url } }
+          { type: 'image_url', image_url: { url: im.url } }
         ] }
       ], 900);
       var crit = String(out.text || '').trim();
-      if (!crit || crit === '无' || crit.indexOf('改为') < 0) {
+      if (!hasFixCritique(crit)) {
         setStatus('没发现文字错误，不用重绘', 'ok');
         return;
       }
@@ -2487,27 +2518,41 @@
         watermark: state.watermark,
         prompt_extend: false,
         response_format: 'b64_json',
-        images: [{ image_url: url }],
-        size: (state.lastShot.w && state.lastShot.h) ? (state.lastShot.w + 'x' + state.lastShot.h) : 'auto'
+        images: [{ image_url: im.url }],
+        size: (shot.w > 0 && shot.h > 0) ? legalApiSize(shot.w, shot.h) : 'auto'
       };
       var res = await apiPostPath('/v1/images/edits', body);
       var item = res && res.data && res.data[0];
       if (!item) throw new Error('重绘没有返回图片');
       var buf = item.b64_json ? Buffer.from(item.b64_json, 'base64') : await downloadBinary(item.url);
-      if (!buf || buf.length < 20000) throw new Error('重绘图片数据异常');
+      if (!isImageBuf(buf)) throw new Error('重绘图片数据异常（文件头不是图片）');
       var file = pathMod.join(state.tmp, 'fix_' + Date.now() + '.png');
       fs.writeFileSync(file, buf);
-      var rc = state.lastShot.rect || { x: 0, y: 0, w: state.lastShot.w, h: state.lastShot.h };
+      var rc = shot.rect || { x: 0, y: 0, w: shot.w, h: shot.h };
       var raw = await hostEval(
         'placeImage(' + JSON.stringify(file) + ',' + rc.x + ',' + rc.y + ',' + rc.w + ',' + rc.h + ',' +
-        (state.lastShot.stretch ? 'true' : 'false') + ',' + (state.lastShot.feather || 0) + ',' +
-        (state.lastShot.matchTex ? 'true' : 'false') + ',0)',
+        (shot.stretch ? 'true' : 'false') + ',' + (shot.feather || 0) + ',' +
+        (shot.matchTex ? 'true' : 'false') + ',0)',
         60000
       );
       var pr = parse(raw);
       if (!pr || !pr.ok) throw new Error('重绘回填失败：' + String(raw).slice(0, 100));
       state.fixCount = (state.fixCount || 0) + 1;
-      logLine('fixredraw ok ' + pr.layer + ' v' + state.fixCount);
+      // 关键：重绘结果成为新的「上一版」，否则连点两次/查看/导出拿的还是旧图
+      var fd = pngDim(buf).split('x');
+      state.lastShot = {
+        path: file,
+        w: parseInt(fd[0], 10) || shot.w || 0,
+        h: parseInt(fd[1], 10) || shot.h || 0,
+        layer: pr.layer || '',
+        rect: shot.rect || rc,
+        stretch: shot.stretch,
+        feather: shot.feather || 0,
+        matchTex: shot.matchTex
+      };
+      updateResultBtns();
+      logLine('fixredraw ok ' + pr.layer + ' v' + state.fixCount + ' lastShot ' +
+        state.lastShot.w + 'x' + state.lastShot.h);
       setStatus('已纠错重绘并新建图层「' + pr.layer + '」（第 ' + state.fixCount + ' 版）· 与上一版叠着可对比', 'ok');
     } catch (e) {
       logLine('fixredraw err ' + (e && e.message ? e.message : e));
@@ -2549,6 +2594,22 @@
         img.src = 'file:///' + String(path).replace(/\\/g, '/').replace(/^\//, '');
       } catch (e) { resolve(null); }
     });
+  }
+
+  // 成图 → 可送进 /images/edits 的 data URL：base64 > 7MB 字符（约 5.2MB 二进制，
+  // 接口上限 10MB）就先压成 1600 长边 JPEG。自检修正与纠错重绘共用。
+  async function imageForEdit(buf) {
+    if (!isImageBuf(buf)) return null;
+    var mime = imageMime(buf);
+    var b64 = buf.toString('base64');
+    if (b64.length <= 7 * 1024 * 1024) return { url: 'data:' + mime + ';base64,' + b64 };
+    var ext = mime === 'image/webp' ? '.webp' : (mime === 'image/jpeg' ? '.jpg' : '.png');
+    var tf = pathMod.join(state.tmp || os.tmpdir(), 'editsrc_' + Date.now() + ext);
+    fs.writeFileSync(tf, buf);
+    var j = await refJpeg(tf, 1600);
+    if (!j) { logLine('edit img: jpeg fallback failed'); return null; }
+    logLine('edit img: jpeg fallback ' + j.w + 'x' + j.h + ' ' + (j.url.length / 1048576).toFixed(2) + 'MB');
+    return { url: j.url, w: j.w, h: j.h };
   }
 
   async function buildImages(refs) {
@@ -2703,11 +2764,11 @@
       } else {
         throw new Error('返回里既没有 b64_json 也没有 url');
       }
-      if (!buf || buf.length < 20000) throw new Error('图片数据异常（' + (buf ? buf.length : 0) + ' 字节）');
+      if (!isImageBuf(buf)) throw new Error('图片数据异常（' + (buf ? buf.length : 0) + ' 字节，文件头不是图片）');
 
       var fixedNote = '';
       if (state.selfFix) {
-        var fix = await selfCorrect(buf, prompt, built.body);
+        var fix = await selfCorrect(buf, prompt);
         if (fix && fix.buf) { buf = fix.buf; fixedNote = ' · 自修正'; }
       }
       var file = pathMod.join(state.tmp, 'shot_' + Date.now() + '.png');
@@ -2877,7 +2938,7 @@
     // ExtendScript 全局会残留旧函数，若 eval 失败必须显式暴露，否则会继续跑旧提取代码报「非法参数」
     var ext = '';
     try { ext = String(window.__adobe_cep__.getSystemPath('extension')).replace(/\\/g, '/'); } catch (e) { }
-    var HOST_EXPECT = '0.16.18';
+    var HOST_EXPECT = '0.16.19';
     if (ext) {
       EXT = ext;
       var evRet = await hostEval('$.evalFile(File(' + JSON.stringify(ext + '/host.jsx') + '))', 20000);
@@ -2926,9 +2987,9 @@
       setBusy: setBusy, refreshInfo: refreshInfo, parse: parse
     };
     if (window.SNBSplitterUI) window.SNBSplitterUI.init();
-    $('copyMain').addEventListener('input', applyCopy);
-    $('copySub').addEventListener('input', applyCopy);
-    $('copySell').addEventListener('input', applyCopy);
+    // 海报文案整个区块统一绑定：以后加占位符输入框不用再改这里
+    var copyInputs = $('copyBlock').querySelectorAll('input');
+    for (var ci = 0; ci < copyInputs.length; ci++) copyInputs[ci].addEventListener('input', applyCopy);
     $('selfFix').onchange = function () { state.selfFix = $('selfFix').checked; };
     $('fixRedraw').onclick = fixRedraw;
     $('originToggle').onclick = toggleOrigin;

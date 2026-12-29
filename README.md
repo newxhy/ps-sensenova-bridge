@@ -264,6 +264,14 @@ U1.6 的文字渲染很强，但也会出乱码。两条路径都按官方 `prom
 
 ## 更新日志
 
+**v0.16.20**（代码审查遗留边界）
+
+- **critique 否定句**：`hasFixCritique` 否定前缀优先（「没有发现错字」「未发现乱码」不再被「错字/乱码」误命中）；`FIX_SYSTEM` 改要结构化 `{has_error, issues}`，新增 `parseFixCritique` 兼容旧文本 critique
+- **非 PNG 全链路**：`imageExt()` 让 `shot_` / `fix_` / `rebuild_scene_` 落盘后缀随 MIME 变化；`pngDim()` 补 JPEG SOF、WebP VP8X/VP8/VP8L 宽高解析；`isImageBuf` 判定交给文件头（56 字节的纯色无损 WebP 也放行）
+- **`imageForEdit` 临时文件**：压缩完成后即 `unlink`，不再在 tmp 堆大图
+- **海报空占位符**：`stripUnfilledPlaceholders` 自动移除未填文案占位符所在的短句（如 `poster-02` 的 `[卖点4]`），结构行与 `[配色]` 类风格占位符保留
+- `tools/qa/panel-helpers.test.js` 新增 17 项单测，另用真实 JPEG / WebP(有损/无损) / PNG 验证尺寸与后缀
+
 **v0.16.19**
 
 - **自检修正喂对图**：`selfCorrect` 改为以**刚生成的草稿图**为底走 `/v1/images/edits`（原先文生图退回 `generations` 只拼修正词、图生图重发最初参考图，构图会被整张重抽）

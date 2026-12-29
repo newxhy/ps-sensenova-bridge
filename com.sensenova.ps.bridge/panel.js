@@ -1,5 +1,5 @@
 /* ============================================================
-   日日新 · 生图回填 v0.16.19
+   日日新 · 生图回填 v0.16.20
    面板 → Node(https) → 日日新 API → 本地 PNG → PS(JSX) 智能对象回填
    ============================================================ */
 (function () {
@@ -42,15 +42,14 @@
     { label: '产品入场景', text: '把第一张图里的产品放进当前场景：保持产品外观、标签文字和比例不变，光影与场景透视匹配。' }
   ];
 
-  // 自检修正：视觉模型找文字问题，按官方 critique 格式输出
+  // 自检修正：视觉模型找文字问题，优先结构化 JSON（has_error 明确，不受措辞影响）
   var FIX_SYSTEM = [
     '你是图像校对员。只看画面里的文字，不评价风格、构图、配色。',
     '逐条检查：错字、乱码、缺笔、糊成一团、重复字、被裁断的字、和原提示词不一致的文字。',
-    '有问题按这个格式逐条输出，一行一条：',
-    '把<位置>[x0,y0,x1,y1]内的“错误文字”改为“正确文字”',
-    '位置用 0-1000 归一化坐标（相对整图宽高），x0,y0 是左上，x1,y1 是右下。',
-    '完全没问题就只输出两个字：无',
-    '不要解释、不要补充建议、不要输出其他内容。'
+    '只输出一个 JSON 对象，不要 Markdown 代码块、不要解释、不要输出其他内容：',
+    '{"has_error":false,"issues":[]} 或 {"has_error":true,"issues":[{"position":[x0,y0,x1,y1],"wrong":"错误文字","right":"正确文字"}]}',
+    'position 用 0-1000 归一化坐标（相对整图宽高），x0,y0 是左上，x1,y1 是右下。',
+    '完全没问题就输出 {"has_error":false,"issues":[]}。'
   ].join(String.fromCharCode(10));
 
   var state = {
@@ -138,11 +137,45 @@
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
-  // 读 PNG 头拿真实像素尺寸：判断有没有被缩放
+  // 尺寸解析：PNG(IHDR) / JPEG(SOF) / WebP(VP8X|VP8 |VP8L)。
+  // 名字沿用 pngDim（调用点多），但已支持 U1.6 可能返回的 JPEG/WebP，避免退回 size:'auto'。
   function pngDim(buf) {
     try {
-      if (buf && buf.length > 24 && buf.toString('ascii', 12, 16) === 'IHDR') {
-        return buf.readUInt32BE(16) + 'x' + buf.readUInt32BE(20);
+      if (!buf || buf.length < 24) return '?';
+      var mime = imageMime(buf);
+      if (mime === 'image/png') {
+        return buf.toString('ascii', 12, 16) === 'IHDR'
+          ? buf.readUInt32BE(16) + 'x' + buf.readUInt32BE(20) : '?';
+      }
+      if (mime === 'image/jpeg') {
+        var i = 2;
+        while (i + 9 < buf.length) {
+          if (buf[i] !== 0xff) { i++; continue; }
+          var mk = buf[i + 1];
+          if (mk === 0xd8 || mk === 0x01 || (mk >= 0xd0 && mk <= 0xd7) || mk === 0xff) { i += 2; continue; }
+          var len = buf.readUInt16BE(i + 2);
+          if (len < 2) { i += 2; continue; }
+          // SOF 段：段内 i+5 是高度、i+7 是宽度
+          if ((mk >= 0xc0 && mk <= 0xcf) && mk !== 0xc4 && mk !== 0xc8 && mk !== 0xcc) {
+            return buf.readUInt16BE(i + 7) + 'x' + buf.readUInt16BE(i + 5);
+          }
+          i += 2 + len;
+        }
+        return '?';
+      }
+      if (mime === 'image/webp') {
+        var fourcc = buf.toString('ascii', 12, 16);
+        if (fourcc === 'VP8X' && buf.length >= 30) {
+          return (1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16))) + 'x' +
+                 (1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16)));
+        }
+        if (fourcc === 'VP8 ' && buf.length >= 30 && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+          return (buf.readUInt16LE(26) & 0x3fff) + 'x' + (buf.readUInt16LE(28) & 0x3fff);
+        }
+        if (fourcc === 'VP8L' && buf.length >= 25 && buf[20] === 0x2f) {
+          var bits = buf.readUInt32LE(21);
+          return ((bits & 0x3fff) + 1) + 'x' + (((bits >> 14) & 0x3fff) + 1);
+        }
       }
     } catch (e) { }
     return '?';
@@ -157,16 +190,48 @@
     if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
     return '';
   }
-  function isImageBuf(buf) { return !!imageMime(buf) && buf.length >= 1024; }
+  // 判定交给文件头；长度门槛与 imageMime 一致，别误杀纯色小 WebP（可能只有几十字节）
+  function isImageBuf(buf) { return !!imageMime(buf) && buf.length >= 24; }
+  function imageExt(buf) {
+    var m = imageMime(buf);
+    return m === 'image/webp' ? '.webp' : (m === 'image/jpeg' ? '.jpg' : '.png');
+  }
 
-  // 视觉模型判定是否真给了纠错意见：FIX_SYSTEM 要求「…改为…」，但模型常写成
-  // 「应为」「需修正」「纠正为」，或只给带坐标的 critique；宽松匹配 + 排除「无」
+  // 文本兜底判定：否定句优先（「没有发现错字」「未发现乱码」不能被「错字/乱码」误命中），
+  // 但出现明确修正指令（改为 / 应为 / 带坐标）时以指令为准。
   function hasFixCritique(c) {
     var s = String(c || '').trim();
     if (!s || /^无[。.！!、\s]*$/.test(s)) return false;
     if (/^(没有|未发现|无错误|无问题|没问题|无需|OK|ok)[\s，,。.:：]*$/.test(s)) return false;
-    return /(改为|改成|应为|应是|需修正|需改为|纠正|更正|替换为|错字|乱码|缺笔|重复字|被裁断|不一致)/.test(s) ||
+    var cmd = /(改为|改成|应为|应是|需修正为|纠正为|更正为|替换为)/.test(s) ||
       /\[\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\]/.test(s);
+    var neg = /(没有|未发现|不存在|并无|无)(发现|明显)?(的)?(错字|乱码|错误|问题|文字问题|异常|需要修正|需修正)/.test(s);
+    if (neg && !cmd) return false;
+    return cmd || /(错字|乱码|缺笔|重复字|被裁断|不一致|需修正|纠正|更正)/.test(s);
+  }
+
+  // 优先结构化 JSON（FIX_SYSTEM 首选输出），文本 critique 作为兼容回退
+  function parseFixCritique(c) {
+    var s = String(c || '').trim();
+    var m = s.match(/\{[\s\S]*\}/);
+    if (m) {
+      try {
+        var o = JSON.parse(m[0]);
+        if (typeof o.has_error === 'boolean') {
+          var issues = Array.isArray(o.issues) ? o.issues : [];
+          var lines = [];
+          for (var i = 0; i < issues.length; i++) {
+            var it = issues[i];
+            if (typeof it === 'string') { lines.push(it); continue; }
+            if (!it || typeof it !== 'object') continue;
+            var pos = Array.isArray(it.position) ? '[' + it.position.join(',') + ']' : '';
+            lines.push('把' + pos + '内的「' + (it.wrong || it.from || '') + '」改为「' + (it.right || it.to || '') + '」');
+          }
+          return { hasError: !!o.has_error, crit: lines.join('；') || (o.has_error ? JSON.stringify(o) : '') };
+        }
+      } catch (eJ) { }
+    }
+    return { hasError: hasFixCritique(s), crit: s };
   }
 
   // ---------- 自动对齐：模型重绘会让内容轻微缩放/平移，回填前用配准把生成图对回参考图 ----------
@@ -1508,6 +1573,33 @@
       (s.needs > 1 ? ' · 模板需 ' + s.needs + ' 张图，当前只送 1 张' : '') + ' · 可「撤销填入」', 'ok');
   }
 
+  // 未填的文案占位符短句自动移除（如 poster-02 未填 [卖点4] 的「下方一行小字」那句），
+  // 避免提示词残留；只动「单个文案型占位符 + 修饰字 ≤6」的短句，结构行与风格型占位符不动。
+  function stripUnfilledPlaceholders(v) {
+    var lines = String(v || '').split('\n'), out = [];
+    for (var li = 0; li < lines.length; li++) {
+      var parts = lines[li].split(/(，|,|；|;)/);
+      var kept = [], dropped = false;
+      for (var pi = 0; pi < parts.length; pi += 2) {
+        var seg = parts[pi] || '';
+        var ph = seg.match(/\[[^\]\[]+\]/g) || [];
+        var rest = seg.replace(/\[[^\]\[]+\]/g, '')
+          .replace(/[\s，,。.、；;：「」“”"'()（）\-0-9]/g, '');
+        if (ph.length === 1 && /^\[(主标题|副标题|卖点[1-9]|产品|价格|日期)\]$/.test(ph[0]) && rest.length <= 6) {
+          dropped = true;
+          continue;
+        }
+        kept.push(seg + (parts[pi + 1] || ''));
+      }
+      var line = kept.join('');
+      if (dropped) line = line.replace(/[，,；;、\s]+$/, '');
+      if (dropped && !line) continue;
+      if (dropped && line && !/[。.!！?？]$/.test(line)) line += '。';
+      out.push(line);
+    }
+    return out.join('\n');
+  }
+
   // 用「海报文案」输入框替换模板里的方括号占位符。
   // data-ph 可写多个占位符（英文逗号分隔），新增占位符只改 index.html 不用动这里；
   // [卖点N] 单独按「、」分隔的第 N 条替换，poster-02 的 [卖点4] 也能吃到。
@@ -1528,6 +1620,7 @@
       .map(function (x) { return x.trim(); })
       .filter(function (x) { return x; });
     for (var i = 0; i < 4; i++) if (sell[i]) v = v.split('[卖点' + (i + 1) + ']').join(sell[i]);
+    v = stripUnfilledPlaceholders(v);
     var ta = $('prompt');
     ta.value = v;
     $('pLen').textContent = v.length + ' 字';
@@ -2374,7 +2467,7 @@
         var item0 = res && res.data && res.data[0];
         if (!item0 || !item0.b64_json) throw new Error('场景底重绘没有返回图片');
         var buf = Buffer.from(item0.b64_json, 'base64');
-        var scenePath = pathMod.join(state.tmp, 'rebuild_scene_' + Date.now() + '.png');
+        var scenePath = pathMod.join(state.tmp, 'rebuild_scene_' + Date.now() + imageExt(buf));
         fs.writeFileSync(scenePath, buf);
         var sceneImg = await loadImageEl(scenePath);
         if (!sceneImg) throw new Error('读不到还原的场景底');
@@ -2448,11 +2541,9 @@
           { type: 'image_url', image_url: { url: im.url } }
         ] }
       ], 900);
-      var crit = String(out.text || '').trim();
-      if (!hasFixCritique(crit)) {
-        logLine('selffix: clean');
-        return null;
-      }
+      var fx = parseFixCritique(String(out.text || ''));
+      if (!fx.hasError) { logLine('selffix: clean'); return null; }
+      var crit = fx.crit;
       logLine('selffix crit: ' + crit.replace(/\s+/g, ' ').slice(0, 200));
       setStatus('自修正：发现文字问题，正在按草稿图修正…');
       var dim = pngDim(buf).split('x');
@@ -2504,11 +2595,12 @@
           { type: 'image_url', image_url: { url: im.url } }
         ] }
       ], 900);
-      var crit = String(out.text || '').trim();
-      if (!hasFixCritique(crit)) {
+      var fx = parseFixCritique(String(out.text || ''));
+      if (!fx.hasError) {
         setStatus('没发现文字错误，不用重绘', 'ok');
         return;
       }
+      var crit = fx.crit;
       logLine('fixredraw crit: ' + crit.replace(/\s+/g, ' ').slice(0, 200));
       setStatus('发现文字问题，正在重绘…');
       var body = {
@@ -2526,7 +2618,7 @@
       if (!item) throw new Error('重绘没有返回图片');
       var buf = item.b64_json ? Buffer.from(item.b64_json, 'base64') : await downloadBinary(item.url);
       if (!isImageBuf(buf)) throw new Error('重绘图片数据异常（文件头不是图片）');
-      var file = pathMod.join(state.tmp, 'fix_' + Date.now() + '.png');
+      var file = pathMod.join(state.tmp, 'fix_' + Date.now() + imageExt(buf));
       fs.writeFileSync(file, buf);
       var rc = shot.rect || { x: 0, y: 0, w: shot.w, h: shot.h };
       var raw = await hostEval(
@@ -2603,10 +2695,10 @@
     var mime = imageMime(buf);
     var b64 = buf.toString('base64');
     if (b64.length <= 7 * 1024 * 1024) return { url: 'data:' + mime + ';base64,' + b64 };
-    var ext = mime === 'image/webp' ? '.webp' : (mime === 'image/jpeg' ? '.jpg' : '.png');
-    var tf = pathMod.join(state.tmp || os.tmpdir(), 'editsrc_' + Date.now() + ext);
+    var tf = pathMod.join(state.tmp || os.tmpdir(), 'editsrc_' + Date.now() + imageExt(buf));
     fs.writeFileSync(tf, buf);
     var j = await refJpeg(tf, 1600);
+    try { fs.unlinkSync(tf); } catch (eU) { }   // 压缩完即清，别在 tmp 里堆大图
     if (!j) { logLine('edit img: jpeg fallback failed'); return null; }
     logLine('edit img: jpeg fallback ' + j.w + 'x' + j.h + ' ' + (j.url.length / 1048576).toFixed(2) + 'MB');
     return { url: j.url, w: j.w, h: j.h };
@@ -2771,7 +2863,7 @@
         var fix = await selfCorrect(buf, prompt);
         if (fix && fix.buf) { buf = fix.buf; fixedNote = ' · 自修正'; }
       }
-      var file = pathMod.join(state.tmp, 'shot_' + Date.now() + '.png');
+      var file = pathMod.join(state.tmp, 'shot_' + Date.now() + imageExt(buf));
       fs.writeFileSync(file, buf);
       var shotDim = pngDim(buf).split('x');
       state.lastShot = {
@@ -2938,7 +3030,7 @@
     // ExtendScript 全局会残留旧函数，若 eval 失败必须显式暴露，否则会继续跑旧提取代码报「非法参数」
     var ext = '';
     try { ext = String(window.__adobe_cep__.getSystemPath('extension')).replace(/\\/g, '/'); } catch (e) { }
-    var HOST_EXPECT = '0.16.19';
+    var HOST_EXPECT = '0.16.20';
     if (ext) {
       EXT = ext;
       var evRet = await hostEval('$.evalFile(File(' + JSON.stringify(ext + '/host.jsx') + '))', 20000);

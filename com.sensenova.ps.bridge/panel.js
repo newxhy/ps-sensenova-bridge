@@ -1,5 +1,5 @@
 /* ============================================================
-   日日新 · 生图回填 v0.17.0
+   日日新 · 生图回填 v0.17.1
    面板 → Node(https) → 日日新 API → 本地 PNG → PS(JSX) 智能对象回填
    ============================================================ */
 (function () {
@@ -3535,7 +3535,7 @@
     // ExtendScript 全局会残留旧函数，若 eval 失败必须显式暴露，否则会继续跑旧提取代码报「非法参数」
     var ext = '';
     try { ext = String(window.__adobe_cep__.getSystemPath('extension')).replace(/\\/g, '/'); } catch (e) { }
-    var HOST_EXPECT = '0.17.0';
+    var HOST_EXPECT = '0.17.1';
     if (ext) {
       EXT = ext;
       var evRet = await hostEval('$.evalFile(File(' + JSON.stringify(ext + '/host.jsx') + '))', 20000);

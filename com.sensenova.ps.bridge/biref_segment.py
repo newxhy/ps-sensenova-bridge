@@ -305,19 +305,33 @@ def rebuild_background(pil, mode="clean", hint="", target=None):
     return bg
 
 
+def _num_or(v, default):
+    """0 是合法数值，不能被 or 默认值顶掉；None/空串/非数字才回退。"""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return default
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def build_shadow(alpha, light="left", strength=55):
     """产品 alpha → 接触阴影 RGBA：按主光向偏移 + 高斯模糊。
     输出只有黑色 + alpha，PS 里设正片叠底并调不透明度即可；不碰产品像素。"""
     import cv2
     a = np.asarray(alpha.convert("L"), dtype=np.float32) / 255.0
     H, W = a.shape
-    s = max(0.0, min(100.0, float(strength)))
+    s = max(0.0, min(100.0, _num_or(strength, 55.0)))
+    # 强度 0 = 不要阴影：直接出全透明层，不参与任何偏移/模糊
+    if s <= 0.0:
+        return Image.fromarray(np.zeros((H, W, 4), dtype=np.uint8), "RGBA")
     dx, dy = 0.0, 4.0
     if light == "left": dx, dy = 14.0, 6.0
     elif light == "right": dx, dy = -14.0, 6.0
     elif light == "top": dx, dy = 0.0, 14.0
     elif light == "back": dx, dy = 0.0, 20.0
-    # 光越强影子越短，按强度略收偏移
+    # 强度语义 = 阴影强度（与 scene-kit.shadowParams 一致）：越强 → 偏移越长、模糊越大、越浓
+    # 有效偏移 = dx*k / dy*k，k 从 0.6 单调升到 1.2
     k = 0.6 + s / 100.0 * 0.6
     sh = cv2.warpAffine(a, np.float32([[1, 0, dx * k], [0, 1, dy * k]]), (W, H), borderValue=0)
     sh = cv2.GaussianBlur(sh, (0, 0), 6 + s * 0.16)
@@ -389,7 +403,7 @@ class Handler(BaseHTTPRequestHandler):
                 if target:
                     alpha = alpha.resize(target, Image.LANCZOS)
                 sh = build_shadow(alpha, req.get("light_direction") or "left",
-                                  float(req.get("strength") or 55))
+                                  _num_or(req.get("strength"), 55.0))
                 out = req.get("out_shadow") or "snb_shadow_%d.png" % int(time.time() * 1000)
                 os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
                 sh.save(out)

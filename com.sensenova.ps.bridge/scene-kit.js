@@ -106,24 +106,65 @@
     front: '正面柔光，影子很浅且居中',
     back: '逆光轮廓光，影子朝前延伸'
   };
+  var ZONE_TEXT = {
+    'top': '画面上部', 'top-left': '画面左上', 'top-right': '画面右上',
+    'left': '画面左侧', 'right': '画面右侧', 'bottom': '画面底部',
+    'bottom-left': '画面左下', 'bottom-right': '画面右下'
+  };
+  /* 放宽的数值解析：0 是合法值，不能被 || 默认值顶掉；空串/null/undefined/非数字才回退 */
+  function toNum(v, dflt) {
+    if (v === null || v === undefined) return dflt;
+    if (typeof v === 'string' && !v.trim()) return dflt;
+    var n = Number(v);
+    return isFinite(n) ? n : dflt;
+  }
 
-  /* 空场景底图提示词：同机位、同主光向、台面清晰、中心与文案槽位留空、禁止文字 */
+  /* 空场景底图提示词（v0.17.1 重写）：U1.6 对否定句不敏感，
+     所以正着写「只有台面/背景/光线」，并把 DNA 里带「瓶/产品/商品/主体」的词过滤掉，
+     否则模型会照着词在空镜里画一个瓶子（实测画出过别的品牌的瓶子）。 */
+  var PROD_WORDS = /(瓶身|瓶|产品|商品|主体|包装|罐|杯|水果|饮料|可乐|汽水|logo|标签)/gi;
+  function scrubSceneText(v) {
+    return str(v).replace(PROD_WORDS, '').replace(/[，,、；;]{2,}/g, '，')
+      .replace(/^[，,、；;\s]+/, '').replace(/[，,、；;\s]+$/, '');
+  }
   function buildBackgroundPrompt(dna, opts) {
     var d = validateShotDNA(dna);
     if (!d) return '';
     var o = opts || {};
     var parts = [
-      '一张用于电商主图的空场景背景照片，不含任何商品主体与模特。',
-      '机位：' + ANGLE_TEXT[d.camera_angle] + '，与后续放入的产品透视一致。',
-      '布光：' + LIGHT_TEXT[d.light_direction] + '，色温与产品图一致。',
-      '台面/接触面清晰可见，材质为' + (d.material || '与产品调性相符的干净材质') + '，边缘有自然的接触阴影过渡。',
-      '主体色参考 ' + (d.dominant_colors.join(' / ') || '产品主色') + '，整体配色克制、不抢主体。'
+      '一张空镜照片（空场景底图）：画面里只有台面、背景和光线，空无一物，没有任何物品。',
+      '机位：' + ANGLE_TEXT[d.camera_angle] + '。',
+      '布光：' + LIGHT_TEXT[d.light_direction] + '。',
+      '台面/接触面清晰可见，材质为' + (scrubSceneText(d.material) || '干净哑光材质') + '，台面平整干净。',
+      '配色参考 ' + (d.dominant_colors.join(' / ') || '素净中性色') + '，整体克制。'
     ];
-    if (d.suggested_scene) parts.push('场景：' + d.suggested_scene + '，只做简洁的环境暗示，不堆道具。');
-    if (d.negative_space_hint) parts.push('留白：' + d.negative_space_hint + '；该区域保持干净渐变或纯色，供后期排版。');
-    parts.push('画面中心留出放置产品的空位，' + (str(o.text_zone) || '上部/侧边') + '留出大面积干净的文字槽位。');
-    parts.push(NO_TEXT);
+    var scene = scrubSceneText(d.suggested_scene);
+    if (scene) parts.push('环境：' + scene + '，只有环境与台面，不摆任何道具。');
+    var hint = scrubSceneText(d.negative_space_hint);
+    if (hint) parts.push('留白：' + hint + '，该区域保持干净的渐变或纯色。');
+    parts.push('画面中央和四周都要留出大面积干净的留白。');
+    parts.push('整张图里没有任何瓶子、罐子、杯子、盒子、水果、人物，也没有任何文字、字母、数字、logo、水印或价签。');
     if (str(o.extra)) parts.push(str(o.extra).slice(0, 160) + '。');
+    return parts.join('');
+  }
+
+  /* 场景融入（模块二 · 阶段 C）融合提示词：AI 只负责统一光影，
+     主体中心像素由 PS 保护蒙版守住（内缩 + 羽化），所以提示词约束必须写死。 */
+  var FUSE_RULES = '严格保持产品主体的外观、形状、结构、包装文字、logo、颜色、比例与在画面中的位置完全不变；' +
+    '不增减任何物体，不改背景构图，不新增任何文字、字母、数字、水印、标签或道具。';
+  function buildFusePrompt(dna, opts) {
+    var o = opts || {};
+    var d = validateShotDNA(dna);
+    var parts = [
+      '对这张电商产品合成图做轻量光影统一融合。' + FUSE_RULES,
+      '只做四件事：让主体受光方向与场景一致；在主体底部及与台面接触处补自然接触阴影与环境遮蔽；' +
+      '必要时加很淡的地面倒影；让主体边缘吃到一点环境反光。'
+    ];
+    if (d) {
+      parts.push('主光方向：' + LIGHT_TEXT[d.light_direction] + '；场景氛围：' +
+        (d.suggested_scene || d.material || '与台面一致的干净环境') + '。');
+    }
+    if (str(o.extra)) parts.push(str(o.extra).slice(0, 120) + '。');
     return parts.join('');
   }
 
@@ -168,9 +209,11 @@
     return out;
   }
 
-  /* 阴影参数：服务端生成阴影 PNG 与 PS 层不透明度共用同一份定义 */
+  /* 阴影参数：服务端生成阴影 PNG 与 PS 层不透明度共用同一份定义
+     强度 0 是合法值（不要阴影），不能被默认值顶掉；语义=阴影强度：
+     强度越大 → 偏移越长（build_shadow 的 k）、模糊越大、PS 层不透明度越高 */
   function shadowParams(light, strength) {
-    var s = Math.max(0, Math.min(100, Number(strength) || 55));
+    var s = Math.max(0, Math.min(100, toNum(strength, 55)));
     var dir = oneOf(light, LIGHTS, 'left');
     var dx = 0, dy = 0;
     if (dir === 'left') { dx = 14; dy = 6; }
@@ -178,7 +221,9 @@
     else if (dir === 'top') { dx = 0; dy = 14; }
     else if (dir === 'back') { dx = 0; dy = 20; }
     else { dx = 0; dy = 4; }
-    return { direction: dir, dx: dx, dy: dy, blur: Math.round(6 + s * 0.16),
+    var k = 0.6 + s / 100 * 0.6;   // 与 biref_segment.build_shadow 的 k 同式：有效偏移 = dx*k / dy*k
+    return { direction: dir, dx: dx, dy: dy, k: Math.round(k * 100) / 100,
+      blur: Math.round(6 + s * 0.16),
       opacity: Math.round(s * 0.8), strength: s };
   }
 
@@ -189,6 +234,7 @@
     validateShotDNA: validateShotDNA,
     validateStyleDNA: validateStyleDNA,
     buildBackgroundPrompt: buildBackgroundPrompt,
+    buildFusePrompt: buildFusePrompt,
     slotsByIds: slotsByIds,
     buildSlotPrompt: buildSlotPrompt,
     buildSlotPrompts: buildSlotPrompts,

@@ -163,13 +163,18 @@
     <div class="row">
       <label class="chk" title="出图后让视觉模型检查画面文字，发现错字/糊字就带修正意见重新生成一次（多消耗 1 次出图）"><input type="checkbox" id="selfFix" />生成后自检修正</label>
     </div>
+    <div class="row">
+      <label class="chk" title="平台侧自修正（self_correction）：模型出图后自己对照提示词检查文字并重画，多跑 1 轮采样、慢一些；关掉则只走上面那套外部 VLM 自检"><input type="checkbox" id="nativeFix" checked />平台自修正（服务端）</label>
+    </div>
     <button id="run" class="primary big">生成并回填</button>
     <button id="fixRedraw" class="ghost" disabled title="拿上一版成图当底稿：视觉模型对照原提示词挑文字错误 → 带纠错指令调 /images/edits 重绘 → 新建图层供对比">海报纠错重绘（对上一版）</button>
     <div class="row">
       <button id="runCancel" class="ghost grow" disabled title="中断本次请求，不执行回填">取消</button>
       <button id="runView" class="ghost grow" disabled title="按 1:1 原尺寸查看本次生成的图">查看原尺寸</button>
       <button id="runExport" class="ghost grow" disabled title="把本次生成的图另存为 PNG">导出</button>
+      <button id="retryPlace" class="ghost grow" disabled title="图已经生成好了，只是回填 PS 失败：点这里只重跑回填，不会再调 API">重试回填</button>
     </div>
+    <div class="hint" id="costInfo"></div>
   </section>
 
   <section class="block" id="smartSplit">
@@ -268,10 +273,25 @@
       <textarea id="scDna" class="prompt" rows="6" spellcheck="false" placeholder="点「分析机位」后这里出现结构化 JSON；可手动改机位/光向/配色"></textarea>
     </details>
     <div class="row">
-      <button id="scRun" class="primary grow" title="抠图 → 分析机位 → U1.6 生成空场景 → PS 三层编组（背景 / 接触阴影 / 产品原像素）">生成配景并编组</button>
-      <button id="scFuse" class="ghost" disabled title="AI 光影统一融合（模块二，阶段 C 开放）">AI 光影统一融合</button>
+      <button id="scRun" class="primary grow" title="抠图 → 分析机位 → U1.6 生成空场景 → 合成 → U1.6 edits 统一光影融合 → PS 四层编组（背景 / 接触阴影 / 产品原像素 / 光影层）">生成配景并编组</button>
+      <button id="scFuse" class="ghost" title="用 U1.6 edits 对合成图做光影统一融合（生成配景后自动执行一次；也可重跑）">AI 光影统一融合</button>
     </div>
-    <div class="hint">产品层用 BiRefNet-lite 蒙版 + 原图像素，<b>只平移不缩放</b>；阴影层按主光向偏移并设正片叠底；背景为 U1.6 生成的空场景，提示词强制同机位同光向、中心与文案槽位留空、禁止任何文字水印。需先运行 start_biref.cmd。</div>
+    <div class="hint">产品层用 PS「选择主体」抠出的透明图 + 原图像素，<b>只平移不缩放</b>；阴影层由产品轮廓按主光向偏移模糊生成、正片叠底；背景为 U1.6 生成的空场景。然后把「背景+阴影+产品」合成图交给 U1.6 edits 做<b>光影统一融合</b>（产品按场景主光重新打光、补接触阴影与倒影），差分得到最上层的<b>光影层</b>——关掉光影层就是原像素可回退。全程在 PS + 面板内完成，<b>不需要本地服务</b>。</div>
+  </section>
+
+  <section class="block">
+    <div class="row">
+      <label class="chk" title="把每次请求体（base64 已替换成长度）和响应体写到 %TEMP%\SenseNovaBridge\debug\，只留最近 20 个文件；排查 400 时打开"><input type="checkbox" id="dbg" />调试落盘</label>
+    </div>
+  </section>
+
+  <section class="block">
+    <div class="row">
+      <span class="label">历史</span>
+      <span class="spacer"></span>
+      <span class="hint" id="histCount">—</span>
+    </div>
+    <div id="histList" class="hlist"></div>
   </section>
 
   <footer class="status" id="status">正在连接 Photoshop…</footer>

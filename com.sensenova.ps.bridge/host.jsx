@@ -658,11 +658,12 @@ function buildSceneGroup(payloadJson) {
         var p = null;
         try { p = eval('(' + payloadJson + ')'); } catch (e0) { p = null; }
         if (!p || !p.layers || !p.layers.length) return '{"ok":0,"msg":"没有配景图层"}';
-        var made = [], names = [], i, spec, f, d, l, b, cw, chh, tx, ty;
+        var made = [], names = [], errs = [], i, spec, f, d, l, b, cw, chh, tx, ty, ln;
         for (i = 0; i < p.layers.length; i++) {
             spec = p.layers[i];
+            ln = String(spec.name || ('层 ' + (i + 1)));
             f = new File(spec.path);
-            if (!f.exists) continue;
+            if (!f.exists) { errs.push(ln + ': 文件不存在'); continue; }
             try {
                 d = app.open(f);
                 l = d.activeLayer.duplicate(doc);
@@ -688,9 +689,11 @@ function buildSceneGroup(payloadJson) {
                 }
                 made.push(l);
                 names.push(l.name);
-            } catch (eL) { }
+            } catch (eL) { errs.push(ln + ': ' + eL.message); }
         }
-        if (!made.length) return '{"ok":0,"msg":"没有成功放置的图层"}';
+        if (!made.length) return _json({ ok: 0,
+            msg: '没有成功放置的图层' + (errs.length ? '（' + errs.join('；') + '）' : ''),
+            errors: errs.join(' | ') });
         var grp = doc.layerSets.add();
         grp.name = String(p.group || '产品配景');
         for (i = 0; i < made.length; i++) {
@@ -698,7 +701,138 @@ function buildSceneGroup(payloadJson) {
         }
         grp.visible = true;
         if (p.hideSrc) { try { srcLayer.visible = false; } catch (eH) { } }
-        return _json({ ok: 1, n: made.length, group: grp.name, layers: names.join(' | ') });
+        return _json({ ok: 1, n: made.length, group: grp.name, layers: names.join(' | '),
+            errors: errs.join(' | ') });
+    });
+}
+
+/* ===== v0.17 模块二（阶段 C）：场景融入 · 把 AI 融合图放进三层组 =====
+   层级（从下到上）：背景层 → 融合层 → 光影差异层（默认隐藏，可开关对比）→ 接触阴影层（默认隐藏）→ 产品层。
+   产品层加「内缩 inset px + 羽化 feather px」保护蒙版：中心 90%+ 仍是真实原像素，
+   只有外圈 2~8px 让给 AI 融合图的地面反光/边缘环境光。重跑时先移除旧的融合层/差异层/蒙版。 */
+/* ===== v0.17 模块一（去本地服务）：PS 原生抠图 → 透明产品 PNG =====
+   用 PS 自带「选择主体」(autoCutout) 拿选区，失败回退图层透明度；复制成透明底图层后导出 PNG。 */
+function sceneCutout(outPath, srcPath) {
+    return _wrap(function () {
+        var temp = null, doc = null;
+        if (srcPath) {
+            var sf = new File(srcPath);
+            if (!sf.exists) return _json({ ok: 0, msg: '产品图文件不存在' });
+            temp = app.open(sf);
+            doc = temp;
+        } else {
+            if (!app.documents.length) return _json({ ok: 0, msg: '没有打开的文档' });
+            doc = app.activeDocument;
+        }
+        var tmp = null;
+        try {
+            var src = doc.activeLayer;
+            var got = false;
+            try { doc.selection.deselect(); } catch (e0) { }
+            try { executeAction(stringIDToTypeID('autoCutout'), undefined, DialogModes.NO); got = _hasSel(doc); } catch (e1) { got = false; }
+            if (!got) {
+                try { doc.activeLayer = src; _selectionFromLayerTransparency(); got = _hasSel(doc); } catch (e2) { got = false; }
+            }
+            if (!got) return _json({ ok: 0, msg: 'PS 选择主体没拿到选区（图层没有透明底且主体识别失败）' });
+            doc.activeLayer = src;
+            doc.selection.copy();
+            try { doc.selection.deselect(); } catch (e3) { }
+            tmp = doc.paste();
+            tmp.name = '__scene_cutout_tmp__';
+            doc.activeLayer = tmp;
+            var out = exportRef('document', outPath, 0, true);
+            if (String(out).indexOf('ERR:') === 0) return out;
+            var j = eval('(' + out + ')');
+            return _json({ ok: 1, width: j.w, height: j.h, x: j.x, y: j.y });
+        } finally {
+            try { if (tmp) tmp.remove(); } catch (e4) { }
+            try { doc.selection.deselect(); } catch (e5) { }
+            if (temp) { try { temp.close(SaveOptions.DONOTSAVECHANGES); } catch (e6) { } }
+        }
+    });
+}
+
+function _findSceneGroup(doc) {
+    for (var i = 0; i < doc.layerSets.length; i++) {
+        if (String(doc.layerSets[i].name).indexOf('产品配景') === 0) return doc.layerSets[i];
+    }
+    return null;
+}
+
+function _delLayerMask() {
+    try {
+        var d = new ActionDescriptor();
+        var r = new ActionReference();
+        r.putEnumerated(charIDToTypeID('Chnl'), charIDToTypeID('Chnl'), charIDToTypeID('Msk '));
+        d.putReference(charIDToTypeID('null'), r);
+        d.putBoolean(charIDToTypeID('Aply'), false);
+        executeAction(charIDToTypeID('Dlt '), d, DialogModes.NO);
+        return true;
+    } catch (e) { return false; }
+}
+
+function fuseSceneGroup(payloadJson) {
+    return _wrap(function () {
+        if (!app.documents.length) return _json({ ok: 0, msg: '没有打开的文档' });
+        var doc = app.activeDocument;
+        var p = null;
+        try { p = eval('(' + payloadJson + ')'); } catch (e0) { p = null; }
+        if (!p || !p.fusedPath) return _json({ ok: 0, msg: '缺少融合图' });
+        if (!(new File(p.fusedPath)).exists) return _json({ ok: 0, msg: '融合图文件不存在' });
+        var grp = _findSceneGroup(doc);
+        if (!grp) return _json({ ok: 0, msg: '没找到「产品配景」组，先生成配景并编组' });
+
+        var bg = null, sh = null, prod = null, old = [], i, l, n;
+        for (i = 0; i < grp.layers.length; i++) {
+            l = grp.layers[i];
+            n = String(l.name);
+            if (n.indexOf('背景层') === 0) bg = l;
+            else if (n.indexOf('接触阴影层') === 0) sh = l;
+            else if (n.indexOf('产品层') === 0) prod = l;
+            else if (n.indexOf('融合层') === 0 || n.indexOf('光影差异层') === 0) old.push(l);
+        }
+        if (!bg || !prod) return _json({ ok: 0, msg: '组里找不到「背景层」或「产品层」，先重新生成配景' });
+        // 重跑：先清掉上一轮的融合层/差异层，避免叠出多份
+        for (i = 0; i < old.length; i++) { try { old[i].remove(); } catch (eR0) { } }
+
+        var W = doc.width.as('px'), H = doc.height.as('px');
+        var fused = _placeFullCanvas(doc, p.fusedPath, '融合层 · AI 光影统一', W, H);
+        fused.move(bg, ElementPlacement.PLACEBEFORE);
+
+        var diffName = '';
+        if (p.diffPath && (new File(p.diffPath)).exists) {
+            try {
+                var dl = _placeFullCanvas(doc, p.diffPath, '光影差异层 · 仅阴影', W, H);
+                dl.move(fused, ElementPlacement.PLACEBEFORE);
+                dl.visible = !!p.showDiff;
+                diffName = dl.name;
+            } catch (eD) { diffName = ''; }
+        }
+
+        var shHidden = false;
+        if (sh && p.hideShadow) { try { sh.visible = false; shHidden = true; } catch (eS) { } }
+
+        var masked = false, maskErr = '', inset = 0, fpx = 0;
+        try {
+            inset = (typeof p.inset === 'number') ? Math.max(0, Math.round(p.inset)) : 6;
+            fpx = (typeof p.feather === 'number') ? Math.max(0, p.feather) : 2;
+        } catch (eN) { inset = 6; fpx = 2; }
+        if (inset > 0 || fpx > 0) {
+            try {
+                doc.activeLayer = prod;
+                _delLayerMask();
+                _selectionFromLayerTransparency();
+                if (inset > 0) doc.selection.contract(inset);
+                if (fpx > 0) doc.selection.feather(UnitValue(fpx, 'px'));
+                _maskFromSelection();
+                masked = true;
+            } catch (eM) { maskErr = String(eM && eM.message ? eM.message : eM); }
+            try { doc.selection.deselect(); } catch (eD2) { }
+        }
+        try { doc.activeLayer = grp; } catch (eA) { }
+        return _json({ ok: 1, group: grp.name, fused: fused.name, diff: diffName,
+            masked: masked, maskErr: maskErr, inset: inset, feather: fpx,
+            shadowHidden: shHidden, n: grp.layers.length });
     });
 }
 

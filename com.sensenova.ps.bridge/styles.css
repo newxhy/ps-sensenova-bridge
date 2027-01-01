@@ -265,3 +265,8 @@ input.search:focus{border-color:var(--accent)}
 .ss-badge.warn{background:#4a3a12;color:#f0c36a}
 .ss-badge.bad{background:#4a1f1f;color:#ff9a94}
 .ss-badge.info{background:#1d3a4a;color:#8fd0f0}
+
+/* 历史 */
+.hlist{display:flex;flex-direction:column;gap:4px;max-height:160px;overflow:auto}
+.hrow{display:flex;align-items:center;gap:6px}
+.hrow .hint{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

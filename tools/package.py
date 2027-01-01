@@ -23,8 +23,28 @@ def version():
     return m.group(1)
 
 
-def main():
+def check_versions():
+    """manifest / index.html / panel.js 三处版本号必须一致，不一致直接拦下。"""
     v = version()
+    html = open(os.path.join(EXT, "index.html"), encoding="utf-8").read()
+    m = re.search(r'<span class="ver">v([^<]+)</span>', html)
+    v_html = m.group(1) if m else None
+    js = open(os.path.join(EXT, "panel.js"), encoding="utf-8").read(600)
+    m2 = re.search(r'生图回填 v([0-9][0-9.]*)', js)
+    v_js = m2.group(1) if m2 else None
+    bad = []
+    if v_html != v:
+        bad.append("index.html 是 v%s" % v_html)
+    if v_js != v:
+        bad.append("panel.js 头是 v%s" % v_js)
+    if bad:
+        raise SystemExit("版本号不一致：manifest = %s，%s" % (v, "；".join(bad)))
+    print("版本号一致：%s" % v)
+    return v
+
+
+def main():
+    v = check_versions()
     out = os.path.join(OUT_DIR, "ps-sensenova-bridge-v%s.zip" % v)
     files = []
     for name in ("LICENSE", "README.md", "安装.bat"):

@@ -71,6 +71,10 @@
     autoAlign: true,
     ratioCustom: null,  // 模板原生画幅 {w,h,label}
     selfFix: false,     // 生成后自检修正
+    nativeFix: true,    // 平台原生自修正（self_correction，默认开；关掉走外部 VLM 循环）
+    debug: false,       // 调试落盘：请求体/响应体写 %TEMP%\SenseNovaBridge\debug
+    cost: 0,            // 本次会话累计估算费用（元）
+    pending: null,      // 已生成但还没回填成功的结果（重试回填用）
     copyTpl: null,      // 海报模板原文（带占位符），文案输入框据此重建
     lastPrompt: '',     // 本次实际使用的提示词
     fixCount: 0,        // 纠错重绘次数
@@ -88,7 +92,7 @@
 
   var BUSY_IDS = ['key', 'saveKey', 'testKey', 'clearKey', 'refSel', 'refDoc', 'refClear',
     'layerOnly', 'autoAlign', 'prompt', 'stretch', 'wm', 'aiExpand', 'matchTex', 'feather', 'run',
-    'expandPrompt', 'refAdd', 'refAddSel', 'splitLayers', 'splitRebuild', 'selfFix', 'fixRedraw',
+    'expandPrompt', 'refAdd', 'refAddSel', 'splitLayers', 'splitRebuild', 'selfFix', 'nativeFix', 'dbg', 'fixRedraw',
     'ssAnalyze', 'ssCancel', 'ssExtract', 'ssExtractAll', 'ssUndo', 'ssRedo', 'ssFeather',
     'ssModeComplete', 'ssModeComponent', 'ssLabels',
     'styleSearch', 'sdFill', 'sdFillEn', 'sdUndo', 'sdClear', 'revPrompt', 'revUndo'];
@@ -105,6 +109,7 @@
       btn.classList.toggle('busy', !!b);
     }
     if (typeof updateResultBtns === 'function') updateResultBtns();
+    if (typeof updateRetryBtn === 'function') updateRetryBtn();
   }
 
   function setStatus(msg, kind) {
@@ -133,6 +138,55 @@
         fs.writeFileSync(logFile, old.slice(-Math.floor(1.2 * 1024 * 1024)), 'utf8');
       }
     } catch (e) { }
+  }
+
+  function dbgSafeText(s) {
+    try {
+      return String(s)
+        // 响应正文常被 JSON.stringify 过一层，引号会变成 \" ，两种都要能脱敏
+        // 结尾引号允许缺失：超长 base64 可能已被截断，不能因为找不到收尾就漏脱敏
+        .replace(/(\\?"b64_json\\?"\s*:\s*\\?")[A-Za-z0-9+/=]+(\\?")?/g, function (m, a, b) { b = b || ''; return a + '<base64 ' + (m.length - a.length - b.length) + 'B>' + b; })
+        .replace(/data:image\/[a-z+]+;base64,[A-Za-z0-9+/=]+/g, function (m) { return '<base64 ' + m.length + 'B>'; })
+        .replace(/sk-[A-Za-z0-9_-]{8,}/g, 'sk-***');
+    } catch (e) { return ''; }
+  }
+
+  // 调试落盘：开了「调试落盘」才写，出 400 时能直接看到原始请求体和响应体（不含 Key / 不含 base64）
+  function dbgDump(kind, path, obj) {
+    if (!state.debug) return;
+    try {
+      if (!state.tmp) return;
+      var dir = pathMod.join(state.tmp, 'debug');
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir);
+      var s = typeof obj === 'string' ? obj : JSON.stringify(obj);
+      s = dbgSafeText(s);
+      if (s.length > 400000) s = s.slice(0, 400000) + '\n…(截断)';
+      fs.writeFileSync(pathMod.join(dir, kind + '-' + Date.now() + '.json'), s, 'utf8');
+      var list = fs.readdirSync(dir).filter(function (n) { return /\.json$/.test(n); }).sort();
+      while (list.length > 20) {
+        try { fs.unlinkSync(pathMod.join(dir, list.shift())); } catch (e2) { }
+      }
+    } catch (e) { }
+  }
+
+  // 用量/费用：按返回的 usage 估算（SD 标清约 0.1 元/张、HD 高清约 0.2 元/张、图片输入约 0.02 元/张）
+  function noteUsage(res) {
+    try {
+      var u = res && res.usage;
+      if (!u) return '';
+      var out = parseInt(u.output_image_count || u.images_count || 1, 10) || 1;
+      var typ = String(u.output_image_type || '').toUpperCase();
+      var per = typ === 'HD' ? 0.2 : 0.1;
+      var imgIn = parseInt(u.input_image_count || 0, 10) || 0;
+      var cost = out * per + imgIn * 0.02;
+      state.cost = (state.cost || 0) + cost;
+      var note = '本次约 ¥' + cost.toFixed(2) + (typ ? '（' + typ + '）' : '') +
+        ' · 累计 ¥' + state.cost.toFixed(2);
+      var el = $('costInfo');
+      if (el) el.textContent = note;
+      logLine('usage ' + JSON.stringify(u).slice(0, 300));
+      return note;
+    } catch (e) { return ''; }
   }
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
@@ -889,6 +943,7 @@
         res.on('end', function () {
           state.req = null;
           var text = Buffer.concat(chunks).toString('utf8');
+          if (state.debug) dbgDump('res', path, { status: res.statusCode, text: text });
           if (res.statusCode >= 200 && res.statusCode < 300) {
             try { resolve(JSON.parse(text)); }
             catch (e) {
@@ -1003,6 +1058,7 @@
             reject(new Error('系统通道返回空内容（exit=' + exitCode + '）'));
             return;
           }
+          if (state.debug) dbgDump('res', path, { status: 200, text: txt });
           try {
             resolve(JSON.parse(txt));
           } catch (e3) {
@@ -1092,6 +1148,7 @@
           if (chunked) bodyBuf = dechunk(bodyBuf);
           var text = bodyBuf.toString('utf8');
           settled = true;
+          if (state.debug) dbgDump('res', path, { status: status, text: text });
           if (status >= 200 && status < 300) {
             try { resolve(JSON.parse(text)); }
             catch (e) { reject(new Error('返回不是 JSON：' + text.slice(0, 120))); }
@@ -1179,6 +1236,7 @@
 
   // path 是完整路径，如 /v1/images/edits、/v1/chat/completions
   function apiPostPath(path, body) {
+    if (state.debug) dbgDump('req', path, body);
     return apiPostNode(path, body).catch(function (e) {
       if (e && e.apiError) throw e;
       if (!apiBlocked(e)) throw e;
@@ -2460,6 +2518,7 @@
         var res = await apiPostPath('/v1/images/edits', {
           model: MODEL, prompt: rmPrompt, n: 1,
           watermark: state.watermark, prompt_extend: false,
+          self_correction: false,
           response_format: 'b64_json',
           size: legalApiSize(iw, ih),
           images: [{ image_url: url }]
@@ -2554,6 +2613,7 @@
         n: 1,
         watermark: state.watermark,
         prompt_extend: false,
+        self_correction: false,   // 外部 VLM 循环已经在挑错，这里不再叠一层服务端自修正
         response_format: 'b64_json',
         images: [{ image_url: im.url }],
         size: (dW > 0 && dH > 0) ? legalApiSize(dW, dH) : 'auto'
@@ -2609,6 +2669,7 @@
         n: 1,
         watermark: state.watermark,
         prompt_extend: false,
+        self_correction: false,
         response_format: 'b64_json',
         images: [{ image_url: im.url }],
         size: (shot.w > 0 && shot.h > 0) ? legalApiSize(shot.w, shot.h) : 'auto'
@@ -2740,6 +2801,7 @@
       n: 1,
       watermark: state.watermark,
       prompt_extend: false,   // 平台侧固定增强已停用：改写交给面板里的「AI 扩写」
+      self_correction: !!state.nativeFix,
       response_format: 'b64_json'
     };
     if (hasRef) {
@@ -2791,6 +2853,8 @@
       docW: state.doc.w,
       docH: state.doc.h
     };
+    state.pending = null;   // 新一轮开始：上一轮没回填成功的作废
+    updateRetryBtn();
     var feather = parseInt($('feather').value, 10);
     if (!isFinite(feather) || feather < 0) feather = 0;
     if (feather > 80) feather = 80;
@@ -2844,6 +2908,7 @@
         $('status').textContent = statusBase + ' · ' + Math.round((Date.now() - t0) / 1000) + 's';
       }, 1000);
       var res = await apiPost(endpoint, built.body);
+      noteUsage(res);
       var item = res && res.data && res.data[0];
       if (!item) throw new Error('返回里没有图片');
 
@@ -2884,74 +2949,184 @@
         ' | feather ' + feather + ' | tex ' + (task.matchTex ? 1 : 0));
 
       // 自动对齐：模型重绘常有 1~2% 的整体缩放/平移，直接回填会在羽化边界露接缝。
-      // 匹配出 s,t 后，不再按原 fill 矩形拉伸整张图，而是把整个图乘以 1/s
-      // 并平移到对齐位置（少掉的那几像素边缘由原图补上，所以不会留白）。
-      var pf = { x: fill.x, y: fill.y, w: fill.w, h: fill.h };
-      var alignNote = '';
-      if (task.autoAlign && task.ref && task.ref.mode === 'file') {
-        logLine('align skip: imported ref');
-      } else if (task.autoAlign && task.ref) {
-        setStatus('已出图，正在自动对齐回填…');
-        try {
-          // estimateAlign 会把两张图都压到回填区的 W:H。stretch=true 时这个非等比拉伸也会
-          // 真实发生在回填里，坐标一致；stretch=false 则是「等比覆盖、居中裁切」，比例不同时
-          // 不能拿被拉伸过的配准结果去算缩放/位移，宁可跳过对齐，也不能错位。
-          var od = pngDim(buf).split('x');
-          var oW = parseInt(od[0], 10) || 0;
-          var oH = parseInt(od[1], 10) || 0;
-          var aspectMismatch = !task.stretch && oW > 0 && oH > 0 &&
-            Math.abs((oW / oH) / (fill.w / fill.h) - 1) > 0.005;
-          if (aspectMismatch) {
-            logLine('align skip: stretch=false and output aspect ' + oW + 'x' + oH +
-              ' differs from fill ' + fill.w + 'x' + fill.h);
-          } else {
-            var al = await estimateAlign(task.ref.path, file, fill.w, fill.h);
-            if (al) {
-              pf = { x: fill.x - al.tx / al.s, y: fill.y - al.ty / al.s,
-                     w: fill.w / al.s, h: fill.h / al.s };
-              alignNote = ' · 对齐×' + al.s.toFixed(3);
-              logLine('align ok s=' + al.s.toFixed(4) + ' tx=' + al.tx.toFixed(2) +
-                ' ty=' + al.ty.toFixed(2) + ' inliers=' + al.inliers + '/' + al.matches);
-            } else {
-              logLine('align skip');
-            }
-          }
-        } catch (eAl) { logLine('align err ' + eAl.message); }
-      }
-
-      if (state.canceled) throw new Error('已取消');
-      // 等待期间的文档切换/画布缩放保护：回填坐标是按开始时的文档算的，不对就绝不落层
-      var nowInfo = parse(await hostEval('getInfo()', 8000));
-      if (!nowInfo || !nowInfo.doc || nowInfo.docId !== task.docId ||
-          nowInfo.w !== task.docW || nowInfo.h !== task.docH) {
-        throw new Error('等待期间 Photoshop 文档或画布已变化，已停止回填');
-      }
-
-      var raw = await hostEval(
-        'placeImage(' + JSON.stringify(file) + ',' +
-        pf.x + ',' + pf.y + ',' + pf.w + ',' + pf.h + ',' +
-        (task.stretch ? 'true' : 'false') + ',' + feather + ',' +
-        (task.matchTex ? 'true' : 'false') + ',' + aboveId + ')',
-        60000
-      );
-      var r = parse(raw);
-      if (!r || !r.ok) throw new Error('回填失败：' + String(raw).slice(0, 120));
-      logLine('mask ' + (r.masked ? 'ok' : (r.maskError ? 'FAIL ' + r.maskError : 'off')));
-
-      if (state.lastShot) state.lastShot.layer = r.layer;
-      setStatus('完成 · ' + r.layer + ' · ' + r.w + '×' + r.h +
-        (r.masked ? ' · 羽化' : '') + (r.textured ? ' · 质感匹配' : '') +
-        (r.maskError ? ' · 羽化失败：' + String(r.maskError).slice(0, 60) : '') +
-        alignNote + fixedNote +
-        ' · 用时 ' + ((Date.now() - t0) / 1000).toFixed(1) + 's', 'ok');
-      trimTemp();
+      // 生成成功 ≠ 回填成功：回填所需的一切存进 pending；回填失败时点「重试回填」只重跑这一段，不再调 API
+      state.pending = {
+        file: file, fill: { x: fill.x, y: fill.y, w: fill.w, h: fill.h },
+        task: task, feather: feather, aboveId: aboveId,
+        docId: task.docId, docW: task.docW, docH: task.docH,
+        outW: parseInt(shotDim[0], 10) || 0, outH: parseInt(shotDim[1], 10) || 0,
+        t0: t0, fixedNote: fixedNote, prompt: String(prompt).slice(0, 2000)
+      };
+      updateRetryBtn();
+      await placeGenerated(state.pending);
     } catch (e) {
       if (state.canceled) setStatus('已取消（未回填）', 'bad');
+      else if (state.pending) setStatus('已生成，回填失败：' + e.message + ' · 可点「重试回填」，不会再调 API', 'bad');
       else setStatus('失败：' + e.message, 'bad');
     } finally {
       if (tick) clearInterval(tick);
       setBusy(false);
     }
+  }
+
+  // 回填：对齐 → 文档校验 → placeImage。失败时 state.pending 保留，点「重试回填」只重跑这一段
+  async function placeGenerated(p) {
+    var task = p.task, fill = p.fill, file = p.file;
+    // 自动对齐：模型重绘常有 1~2% 的整体缩放/平移，直接回填会在羽化边界露接缝。
+    // 匹配出 s,t 后，不再按原 fill 矩形拉伸整张图，而是把整个图乘以 1/s
+    // 并平移到对齐位置（少掉的那几像素边缘由原图补上，所以不会留白）。
+    var pf = { x: fill.x, y: fill.y, w: fill.w, h: fill.h };
+    var alignNote = '';
+    if (task.autoAlign && task.ref && task.ref.mode === 'file') {
+      logLine('align skip: imported ref');
+    } else if (task.autoAlign && task.ref) {
+      setStatus('已出图，正在自动对齐回填…');
+      try {
+        // estimateAlign 会把两张图都压到回填区的 W:H。stretch=true 时这个非等比拉伸也会
+        // 真实发生在回填里，坐标一致；stretch=false 则是「等比覆盖、居中裁切」，比例不同时
+        // 不能拿被拉伸过的配准结果去算缩放/位移，宁可跳过对齐，也不能错位。
+        var oW = p.outW || 0;
+        var oH = p.outH || 0;
+        var aspectMismatch = !task.stretch && oW > 0 && oH > 0 &&
+          Math.abs((oW / oH) / (fill.w / fill.h) - 1) > 0.005;
+        if (aspectMismatch) {
+          logLine('align skip: stretch=false and output aspect ' + oW + 'x' + oH +
+            ' differs from fill ' + fill.w + 'x' + fill.h);
+        } else {
+          var al = await estimateAlign(task.ref.path, file, fill.w, fill.h);
+          if (al) {
+            pf = { x: fill.x - al.tx / al.s, y: fill.y - al.ty / al.s,
+                   w: fill.w / al.s, h: fill.h / al.s };
+            alignNote = ' · 对齐×' + al.s.toFixed(3);
+            logLine('align ok s=' + al.s.toFixed(4) + ' tx=' + al.tx.toFixed(2) +
+              ' ty=' + al.ty.toFixed(2) + ' inliers=' + al.inliers + '/' + al.matches);
+          } else {
+            logLine('align skip');
+          }
+        }
+      } catch (eAl) { logLine('align err ' + eAl.message); }
+    }
+
+    if (state.canceled) throw new Error('已取消');
+    // 等待期间的文档切换/画布缩放保护：回填坐标是按开始时的文档算的，不对就绝不落层
+    var nowInfo = parse(await hostEval('getInfo()', 8000));
+    if (!nowInfo || !nowInfo.doc || nowInfo.docId !== p.docId ||
+        nowInfo.w !== p.docW || nowInfo.h !== p.docH) {
+      throw new Error('等待期间 Photoshop 文档或画布已变化，已停止回填');
+    }
+
+    var raw = await hostEval(
+      'placeImage(' + JSON.stringify(file) + ',' +
+      pf.x + ',' + pf.y + ',' + pf.w + ',' + pf.h + ',' +
+      (task.stretch ? 'true' : 'false') + ',' + p.feather + ',' +
+      (task.matchTex ? 'true' : 'false') + ',' + p.aboveId + ')',
+      60000
+    );
+    var r = parse(raw);
+    if (!r || !r.ok) throw new Error('回填失败：' + String(raw).slice(0, 120));
+    logLine('mask ' + (r.masked ? 'ok' : (r.maskError ? 'FAIL ' + r.maskError : 'off')));
+
+    if (state.lastShot) state.lastShot.layer = r.layer;
+    setStatus('完成 · ' + r.layer + ' · ' + r.w + '×' + r.h +
+      (r.masked ? ' · 羽化' : '') + (r.textured ? ' · 质感匹配' : '') +
+      (r.maskError ? ' · 羽化失败：' + String(r.maskError).slice(0, 60) : '') +
+      alignNote + p.fixedNote +
+      ' · 用时 ' + ((Date.now() - p.t0) / 1000).toFixed(1) + 's', 'ok');
+    state.pending = null;
+    updateRetryBtn();
+    pushHistory({
+      t: new Date().toISOString(), prompt: p.prompt || '',
+      file: file, w: r.w, h: r.h, layer: r.layer,
+      mode: (task.ref ? 'edit' : 'gen')
+    });
+    trimTemp();
+  }
+
+  async function retryPlace() {
+    if (state.busy || !state.pending) return;
+    setBusy(true);
+    try {
+      setStatus('正在重试回填（不会再调 API）…');
+      await placeGenerated(state.pending);
+    } catch (e) {
+      setStatus('已生成，回填失败：' + e.message + ' · 可再点「重试回填」', 'bad');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function updateRetryBtn() {
+    var b = $('retryPlace');
+    if (b) b.disabled = state.busy || !state.pending;
+  }
+
+  // ---------- 历史（%TEMP%\SenseNovaBridge\history.json，留最近 20 条） ----------
+  function histFile() { return state.tmp ? pathMod.join(state.tmp, 'history.json') : ''; }
+
+  function loadHistory() {
+    try {
+      var f = histFile();
+      if (!f || !fs.existsSync(f)) return [];
+      var arr = JSON.parse(fs.readFileSync(f, 'utf8'));
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) { return []; }
+  }
+
+  function pushHistory(rec) {
+    try {
+      var arr = loadHistory();
+      arr.push(rec);
+      var f = histFile();
+      if (f) fs.writeFileSync(f, JSON.stringify(arr.slice(-20)), 'utf8');
+      renderHistory();
+    } catch (e) { }
+  }
+
+  function renderHistory() {
+    var box = $('histList');
+    if (!box) return;
+    var arr = loadHistory().slice().reverse();
+    var cnt = $('histCount');
+    if (cnt) cnt.textContent = arr.length ? (arr.length + ' 条') : '空';
+    box.innerHTML = '';
+    if (!arr.length) {
+      var d = document.createElement('div');
+      d.className = 'hint';
+      d.textContent = '还没有历史';
+      box.appendChild(d);
+      return;
+    }
+    arr.forEach(function (h) {
+      var row = document.createElement('div');
+      row.className = 'hrow';
+      var t = document.createElement('span');
+      t.className = 'hint';
+      t.textContent = String(h.t || '').slice(5, 16).replace('T', ' ') + ' · ' +
+        String(h.prompt || '').slice(0, 28);
+      row.appendChild(t);
+      var b1 = document.createElement('button');
+      b1.className = 'ghost tiny';
+      b1.textContent = '填回';
+      b1.onclick = function () {
+        $('prompt').value = h.prompt || '';
+        $('pLen').textContent = String($('prompt').value).length + ' 字';
+        fitPrompt();
+        updateOriginUI();
+        setStatus('已填回提示词（' + String(h.t || '').slice(5, 16).replace('T', ' ') + '）');
+      };
+      row.appendChild(b1);
+      if (h.file && fs.existsSync(h.file)) {
+        var b2 = document.createElement('button');
+        b2.className = 'ghost tiny';
+        b2.textContent = '查看';
+        b2.onclick = function () {
+          state.lastShot = { path: h.file, w: h.w, h: h.h, layer: h.layer || '' };
+          viewShot();
+        };
+        row.appendChild(b2);
+      }
+      box.appendChild(row);
+    });
   }
 
   async function testKey() {
@@ -2967,6 +3142,7 @@
         size: '512x512',
         watermark: true,
         prompt_extend: false,
+        self_correction: false,
         response_format: 'b64_json'
       });
       var ok = !!(res && res.data && res.data[0]);
@@ -3002,32 +3178,8 @@
   }
 
   // ---------- v0.17 模块一：产品配景（抠图 → 机位分析 → 空场景 → 三层编组）----------
-  var scene = { filePath: '', dna: null };
+  var scene = { filePath: '', dna: null, last: null };
 
-  function scenePost(path, obj, timeoutMs) {
-    return new Promise(function (resolve, reject) {
-      var body = JSON.stringify(obj);
-      var req = http.request({
-        host: '127.0.0.1', port: 17862, path: path, method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
-      }, function (res) {
-        var buf = '';
-        res.on('data', function (c) { buf += c; });
-        res.on('end', function () {
-          try {
-            var j = JSON.parse(buf);
-            if (!j.ok) reject(new Error(j.msg || '本地服务出错'));
-            else resolve(j);
-          } catch (eP) { reject(new Error('本地服务返回异常: ' + buf.slice(0, 140))); }
-        });
-      });
-      req.setTimeout(timeoutMs || 180000, function () { req.destroy(new Error('本地服务超时')); });
-      req.on('error', function (eR) {
-        reject(new Error('本地服务未就绪（先双击 start_biref.cmd）：' + eR.message));
-      });
-      req.write(body); req.end();
-    });
-  }
   function sceneTmp(suffix) { return pathMod.join(state.tmp || os.tmpdir(), 'sc_' + Date.now() + '_' + suffix); }
   function sceneKit() { return window.SNBScene || null; }
 
@@ -3099,6 +3251,171 @@
     } finally { setBusy(false); }
   }
 
+  // 合成图：背景(铺满) + 接触阴影(multiply) + 产品，输出给 U1.6 edits 做光影融合
+  async function sceneComposite(bgPath, shadowPath, productPath, px, py, sp, docW, docH, outPath) {
+    var bg = await loadImageEl(bgPath);
+    var sh = await loadImageEl(shadowPath);
+    var pr = await loadImageEl(productPath);
+    if (!bg || !pr) throw new Error('合成图读取失败');
+    var cv = document.createElement('canvas');
+    cv.width = docW; cv.height = docH;
+    var ctx = cv.getContext('2d');
+    ctx.drawImage(bg, 0, 0, docW, docH);
+    if (sh) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.globalAlpha = Math.max(0, Math.min(1, (sp.opacity || 0) / 100));
+      ctx.drawImage(sh, px, py);
+      ctx.restore();
+    }
+    ctx.drawImage(pr, px, py);
+    var url = cv.toDataURL('image/jpeg', 0.92);
+    fs.writeFileSync(outPath, Buffer.from(url.split(',')[1], 'base64'));
+    return url;
+  }
+
+  // 空场景校验：U1.6 文生图偶尔会在「空镜」里画一个瓶子（实测画出过别的品牌），用 VLM 查一次
+  async function sceneBgOk(buf) {
+    try {
+      var im = await imageForEdit(buf);
+      if (!im) return true;
+      var out = await chatCall([
+        { role: 'system', content: '你是画面审核员。判断图片里有没有瓶子、罐子、杯子、盒子、水果、人物等商品或道具。只输出 JSON：{"object":true} 或 {"object":false}' },
+        { role: 'user', content: [
+          { type: 'text', text: '这是一张本应为「空场景」的背景图。图里有没有任何商品、道具或人物？' },
+          { type: 'image_url', image_url: { url: im.url } }
+        ] }
+      ], 200, { model: VISION_MODEL, noThink: true, tag: 'scene-bgcheck' });
+      var m = String(out.text || '').match(/\{[\s\S]*\}/);
+      if (!m) return true;
+      var j = JSON.parse(m[0]);
+      return j.object !== true;
+    } catch (e) { return true; }
+  }
+
+  // 面板端：PS 原生抠图（host.jsx sceneCutout）→ 透明产品 PNG
+  async function sceneCutout(outPath, srcPath) {
+    var raw = await hostEval('sceneCutout(' + JSON.stringify(outPath) + ',' + JSON.stringify(srcPath || '') + ')', 180000);
+    var r = parse(raw);
+    if (!r || !r.ok) throw new Error('抠图失败：' + (r && r.msg ? r.msg : String(raw).slice(0, 140)));
+    return r;
+  }
+
+  // 面板端：程序化接触阴影（产品轮廓涂黑 → 按主光向偏移 → 模糊），替代本地 /shadow
+  async function sceneShadow(productPath, sp, outPath) {
+    var im = await loadImageEl(productPath);
+    if (!im) throw new Error('产品图读不出来');
+    var w = im.width, h = im.height;
+    var a = document.createElement('canvas'); a.width = w; a.height = h;
+    var c1 = a.getContext('2d');
+    c1.drawImage(im, 0, 0);
+    c1.globalCompositeOperation = 'source-in';
+    c1.fillStyle = '#000';
+    c1.fillRect(0, 0, w, h);
+    var b = document.createElement('canvas'); b.width = w; b.height = h;
+    var c2 = b.getContext('2d');
+    try { c2.filter = 'blur(' + Math.max(0, Number(sp.blur) || 0) + 'px)'; } catch (eF) { }
+    c2.drawImage(a, Number(sp.dx) || 0, Number(sp.dy) || 0);
+    var url = b.toDataURL('image/png');
+    fs.writeFileSync(outPath, Buffer.from(url.split(',')[1], 'base64'));
+    return url;
+  }
+
+  // 面板端：|融合图 - 合成图| 逐通道最大差 → 3x3 均值模糊 → 作为 alpha（RGB 取融合图），替代本地 /blend_diff
+  async function sceneDiff(compPath, fusePath, outPath) {
+    var A = await loadImageEl(compPath), B = await loadImageEl(fusePath);
+    if (!A || !B) throw new Error('差分图读取失败');
+    var w = A.width, h = A.height;
+    var cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+    var ctx = cv.getContext('2d');
+    ctx.drawImage(B, 0, 0, w, h);
+    var ib = ctx.getImageData(0, 0, w, h);
+    var c2 = document.createElement('canvas'); c2.width = w; c2.height = h;
+    var ctx2 = c2.getContext('2d');
+    ctx2.drawImage(A, 0, 0, w, h);
+    var ia = ctx2.getImageData(0, 0, w, h);
+    var n = w * h, d = new Uint8ClampedArray(n), i, j;
+    for (i = 0, j = 0; i < n; i++, j += 4) {
+      var r1 = Math.abs(ib.data[j] - ia.data[j]);
+      var g1 = Math.abs(ib.data[j + 1] - ia.data[j + 1]);
+      var b1 = Math.abs(ib.data[j + 2] - ia.data[j + 2]);
+      d[i] = Math.max(r1, g1, b1);
+    }
+    var bl = new Uint8ClampedArray(n), y, x, yy, xx, s, cnt;
+    for (y = 0; y < h; y++) {
+      for (x = 0; x < w; x++) {
+        s = 0; cnt = 0;
+        for (yy = Math.max(0, y - 1); yy <= Math.min(h - 1, y + 1); yy++) {
+          for (xx = Math.max(0, x - 1); xx <= Math.min(w - 1, x + 1); xx++) { s += d[yy * w + xx]; cnt++; }
+        }
+        bl[y * w + x] = s / cnt;
+      }
+    }
+    var out = ctx.getImageData(0, 0, w, h);
+    for (i = 0, j = 3; i < n; i++, j += 4) out.data[j] = bl[i];
+    ctx.putImageData(out, 0, 0);
+    var url = cv.toDataURL('image/png');
+    fs.writeFileSync(outPath, Buffer.from(url.split(',')[1], 'base64'));
+    return url;
+  }
+
+  // 阶段 C：合成图 → U1.6 edits 统一光影 → 差分 → fuseSceneGroup 放进「产品配景」组（host.jsx）
+  async function sceneFuse(dna, ctx) {
+    var K = sceneKit();
+    if (!K) throw new Error('scene-kit.js 没加载：关面板重开');
+    var docW = state.doc.w, docH = state.doc.h;
+    setStatus('正在融合：把合成图交给 U1.6 统一光影…');
+    var compPath = sceneTmp('composite.jpg');
+    var compUrl = await sceneComposite(ctx.bgPath, ctx.shadowPath, ctx.productPath, ctx.px, ctx.py, ctx.sp, docW, docH, compPath);
+    var fusePrompt = K.buildFusePrompt(dna, { extra: String($('scScene').value || '') });
+    var fres = await apiPostPath('/v1/images/edits', {
+      model: MODEL, prompt: fusePrompt, n: 1,
+      watermark: state.watermark, prompt_extend: false,
+      self_correction: !!state.nativeFix,
+      response_format: 'b64_json',
+      size: legalApiSize(docW, docH),
+      images: [{ image_url: compUrl }]
+    });
+    var fitem = fres && fres.data && fres.data[0];
+    if (!fitem) throw new Error('融合图没有返回');
+    var fbuf = fitem.b64_json ? Buffer.from(fitem.b64_json, 'base64') : await downloadBinary(fitem.url);
+    if (!isImageBuf(fbuf)) throw new Error('融合图数据异常');
+    var fusePath = sceneTmp('fuse' + imageExt(fbuf));
+    fs.writeFileSync(fusePath, fbuf);
+    logLine('scene fuse ' + pngDim(fbuf) + ' prompt ' + fusePrompt.length + '字');
+
+    setStatus('正在差分光影层…');
+    var diffPath = sceneTmp('diff.png');
+    await sceneDiff(compPath, fusePath, diffPath);
+
+    setStatus('正在把融合层放进配景组…');
+    var raw = await hostEval('fuseSceneGroup(' + JSON.stringify(JSON.stringify({
+      fusedPath: fusePath, diffPath: diffPath, showDiff: false, hideShadow: true, inset: 6, feather: 2
+    })) + ')', 90000);
+    var r = parse(raw);
+    if (!r || !r.ok) throw new Error('融合层放置失败：' + (r && r.msg ? r.msg : String(raw).slice(0, 140)));
+    logLine('scene fuse group n=' + r.n + ' masked=' + r.masked + ' ' + (r.maskErr || ''));
+    return r;
+  }
+
+  async function sceneFuseRun() {
+    if (state.busy) return;
+    if (!state.key) { setStatus('先填 API Key', 'bad'); return; }
+    if (!scene.last) { setStatus('先点「生成配景并编组」，再点「AI 光影统一融合」', 'bad'); return; }
+    setBusy(true);
+    try {
+      if (!(await refreshInfo())) throw new Error('没有打开的文档');
+      var fr = await sceneFuse(scene.last.dna, scene.last);
+      $('scState').textContent = fr.n + ' 层 · ' + fr.group + (fr.masked ? ' · 产品层已加保护蒙版' : '');
+      setStatus('融合完成：' + fr.fused + ' 已放进「' + fr.group + '」· ' + fr.n + ' 层' +
+        (fr.masked ? '（产品层已加保护蒙版）' : ''), 'ok');
+      refreshInfo();
+    } catch (e) {
+      logLine('scene fuse err ' + (e && e.message ? e.message : e));
+      setStatus('融合失败：' + (e && e.message ? e.message : e), 'bad');
+    } finally { setBusy(false); }
+  }
+
   async function sceneRun() {
     if (state.busy) return;
     if (!state.key) { setStatus('先填 API Key', 'bad'); return; }
@@ -3120,36 +3437,37 @@
       strength = Math.max(0, Math.min(100, strength));
       var sp = K.shadowParams(dna.light_direction, strength);
 
-      setStatus('正在抠图（BiRefNet-lite）…');
-      var alphaPath = sceneTmp('alpha.png'), productPath = sceneTmp('product.png');
-      var seg = await scenePost('/segment', {
-        image: src, mode: 'full', out_alpha: alphaPath, out_rgba_product: productPath
-      });
-      if (!seg.out_rgba_product) throw new Error('抠图没产出透明产品图');
-      logLine('scene segment fg=' + seg.fg_ratio + ' ' + seg.width + 'x' + seg.height);
+      setStatus('正在抠图（PS 选择主体）…');
+      var productPath = sceneTmp('product.png');
+      var srcMode = String($('scSource').value || 'layer');
+      var seg = await sceneCutout(productPath, srcMode === 'layer' ? '' : src);
+      logLine('scene cutout ' + seg.width + 'x' + seg.height);
 
       setStatus('正在生成接触阴影…');
       var shadowPath = sceneTmp('shadow.png');
-      await scenePost('/shadow', {
-        alpha: alphaPath, light_direction: dna.light_direction,
-        strength: strength, out_shadow: shadowPath
-      });
+      await sceneShadow(productPath, sp, shadowPath);
 
       setStatus('正在生成匹配空场景（U1.6）…');
-      var prompt = K.buildBackgroundPrompt(dna, {
-        extra: String($('scScene').value || ''),
-        text_zone: dna.negative_space_hint || 'top'
-      });
-      var bres = await apiPost('generations', {
-        model: MODEL, prompt: prompt, n: 1,
-        watermark: state.watermark, prompt_extend: false,
-        response_format: 'b64_json',
-        size: legalApiSize(state.doc.w, state.doc.h)
-      });
-      var item = bres && bres.data && bres.data[0];
-      if (!item) throw new Error('背景生成没有返回图片');
-      var bbuf = item.b64_json ? Buffer.from(item.b64_json, 'base64') : await downloadBinary(item.url);
-      if (!isImageBuf(bbuf)) throw new Error('背景图片数据异常');
+      var prompt = K.buildBackgroundPrompt(dna, { extra: String($('scScene').value || '') });
+      var bbuf = null, bgBad = false;
+      for (var attempt = 0; attempt < 2; attempt++) {
+        var bres = await apiPost('generations', {
+          model: MODEL, prompt: prompt, n: 1,
+          watermark: state.watermark, prompt_extend: false,
+          self_correction: !!state.nativeFix,
+          response_format: 'b64_json',
+          size: legalApiSize(state.doc.w, state.doc.h)
+        });
+        var item = bres && bres.data && bres.data[0];
+        if (!item) throw new Error('背景生成没有返回图片');
+        bbuf = item.b64_json ? Buffer.from(item.b64_json, 'base64') : await downloadBinary(item.url);
+        if (!isImageBuf(bbuf)) throw new Error('背景图片数据异常');
+        bgBad = !(await sceneBgOk(bbuf));
+        if (!bgBad) break;
+        logLine('scene bg has object, retry ' + (attempt + 1));
+        prompt = prompt + '再强调一次：画面里不能有任何瓶子、杯子、罐子、商品或道具，只能有空的台面和背景。';
+      }
+      if (bgBad) throw new Error('U1.6 生成的「空场景」里出现了物体（已重试 1 次仍不合格），换个场景描述再试');
       var bgPath = sceneTmp('bg' + imageExt(bbuf));
       fs.writeFileSync(bgPath, bbuf);
 
@@ -3157,6 +3475,7 @@
       var pw = parseInt(pd[0], 10) || seg.width, ph = parseInt(pd[1], 10) || seg.height;
       var docW = state.doc.w, docH = state.doc.h;
       var px = Math.round((docW - pw) / 2), py = Math.round((docH - ph) / 2);
+
       var layers = [
         { path: bgPath, name: '背景层 · AI 空场景', fit: true, x: 0, y: 0, w: docW, h: docH },
         { path: shadowPath, name: '接触阴影层 · ' + dna.light_direction,
@@ -3170,7 +3489,12 @@
       if (!r || !r.ok) throw new Error('PS 编组失败：' + String(raw).slice(0, 140));
       $('scState').textContent = r.n + ' 层 · ' + r.group;
       logLine('scene ok ' + r.layers + ' bg ' + pngDim(bbuf) + ' product ' + pw + 'x' + ph + ' no-resize');
-      setStatus('配景完成：组「' + r.group + '」· ' + r.n + ' 层（产品原像素未缩放）· ' +
+      // 阶段 C：合成 → U1.6 edits 统一光影 → fuseSceneGroup 放进「产品配景」组
+      scene.last = { bgPath: bgPath, shadowPath: shadowPath, productPath: productPath, px: px, py: py, sp: sp, dna: dna };
+      var fr = await sceneFuse(dna, scene.last);
+      $('scFuse').disabled = false;
+      $('scState').textContent = fr.n + ' 层 · ' + fr.group + (fr.masked ? ' · 产品层已加保护蒙版' : '');
+      setStatus('配景完成：组「' + fr.group + '」· ' + fr.n + ' 层（AI 融合光影 + 原像素保护蒙版）· ' +
         ((Date.now() - t0) / 1000).toFixed(1) + 's', 'ok');
       refreshInfo();
     } catch (e) {
@@ -3230,6 +3554,7 @@
     var td = await hostEval('tempDir()', 6000);
     if (/^ERR/.test(td)) { setStatus('临时目录创建失败：' + td, 'bad'); return; }
     state.tmp = td;
+    renderHistory();
 
     await refreshInfo();
     setStatus('就绪 · 只取当前图层（勾选），有选区按选区');
@@ -3264,6 +3589,9 @@
     var copyInputs = $('copyBlock').querySelectorAll('input');
     for (var ci = 0; ci < copyInputs.length; ci++) copyInputs[ci].addEventListener('input', applyCopy);
     $('selfFix').onchange = function () { state.selfFix = $('selfFix').checked; };
+    $('nativeFix').onchange = function () { state.nativeFix = $('nativeFix').checked; };
+    $('dbg').onchange = function () { state.debug = $('dbg').checked; };
+    $('retryPlace').onclick = retryPlace;
     $('fixRedraw').onclick = fixRedraw;
     $('scPick').onclick = function () { $('scFile').click(); };
     $('scFile').onchange = function () {
@@ -3276,6 +3604,7 @@
     };
     $('scAnalyze').onclick = sceneAnalyze;
     $('scRun').onclick = sceneRun;
+    $('scFuse').onclick = sceneFuseRun;
     $('originToggle').onclick = toggleOrigin;
     $('originRestore').onclick = restoreOrigin;
     $('runCancel').onclick = cancelRun;
